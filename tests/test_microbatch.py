@@ -487,7 +487,7 @@ class TestAsyncPipelineMicroBatching(unittest.TestCase):
         self.assertTrue(all(1 <= sz <= 4 for sz in observed_batch_sizes), f"Exceeded B=4: {observed_batch_sizes}")
 
     def test_profile_and_server_cli_micro_batch_size(self) -> None:
-        self.assertEqual(get_profile("pc_16g").micro_batch_size, 1)
+        self.assertEqual(get_profile("pc_16g").micro_batch_size, 4)
         self.assertEqual(get_profile("colab_l4_trt").micro_batch_size, 4)
         parser = server_mod.build_arg_parser()
         args = parser.parse_args(["--profile", "pc_16g", "--micro-batch-size", "4"])

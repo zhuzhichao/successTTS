@@ -50,13 +50,14 @@ class HardwareProfile:
         return replace(self, **kwargs)
 
 
-# Phase 2 RX 6800 XT (16GB ROCm) 实测依据：
-# - 单进程（FP32 + num_beams=1 + 64 槽缓存 + 关 Qwen）实测吞吐 709 句/h，峰值显存 7.70 GB；
-# - 双进程并发因两份 FP32 权重叠加达 15.18 GB + 显存带宽争抢，吞吐反跌至 541 句/h；
-# - 因此推荐单进程（recommended_workers=1）；进一步提速应走单进程内 micro_batch_size=2~4 共享权重，不走多进程。
+# Phase 2 RX 6800 XT (16GB ROCm) 实测依据（48 句黄金评测集，纯 FP32）：
+# - 单进程 B=1（FP32 + num_beams=1 + 64 槽缓存 + 关 Qwen）：715.3 句/h，RTF 1.185，峰值显存 7.54 GB；
+# - 单进程真 Micro-Batching B=2：930.9 句/h，RTF 0.903，峰值显存 8.13 GB；
+# - 单进程真 Micro-Batching B=4：1,119.0 句/h，RTF 0.780，峰值显存 9.34 GB（比现役单句 9.74 GB 还省显存！）；
+# - 双进程并发因两份 FP32 权重叠加达 15.18 GB + 带宽争抢，吞吐反跌至 541 句/h（已淘汰）。
 PC_16G_PROFILE = HardwareProfile(
     name="pc_16g",
-    description="RX 6800 XT 16GB ROCm (single-process FP32 709 lines/h @ 7.70GB peak VRAM)",
+    description="RX 6800 XT 16GB ROCm (single-process FP32 micro-batch B=4: 1,119 lines/h @ 9.34GB VRAM)",
     backend="pytorch",
     use_fp16=False,
     s2mel_fp16=False,
@@ -64,9 +65,9 @@ PC_16G_PROFILE = HardwareProfile(
     num_beams=1,
     cache_size=64,
     recommended_workers=1,
-    prefetch_size=4,
-    max_batch_size=1,
-    micro_batch_size=1,
+    prefetch_size=8,
+    max_batch_size=4,
+    micro_batch_size=4,
     lowvram_offload=False,
     max_chars=None,
 )
