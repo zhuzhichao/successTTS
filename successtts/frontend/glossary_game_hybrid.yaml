@@ -1,0 +1,98 @@
+# successTTS 听审定稿版：拼音 + 中文谐音混合精选词表（0 <unk>、无连字符、不吞音）
+# 定稿依据（2026-12-14 Phase 2 亲耳盲听验收）：
+# - IAA/RPG/M7/SexyyRed/Slop.ai 等采用流畅中文谐音，与角色情绪融合度最高；
+# - FIB/FBI/USB 等以 "B" 收尾或含 "B" 的缩写采用 2.0 原生四声拼音（BI4），避免三声“比”尾音上扬。
+
+whitelist:
+  - BOSS
+  - OK
+  - APP
+  - CPU
+
+terms:
+  # === 原生四声拼音精选（避免三声“比”拖腔）===
+  FIB: AI4 FU5 AI4 BI4
+  FBI: AI4 FU5 BI4 AI4
+  USB: YOU1 AI4 SI1 BI4
+
+  # === A_pron 高频缩写（中文流畅谐音）===
+  GTA6: 吉梯诶六
+  GTA5: 吉梯诶五
+  GTA: 吉梯诶
+  IAA: 艾诶诶
+  ATM: 诶梯艾姆
+  GPS: 吉皮艾斯
+  DJ: 迪杰
+  RPG: 阿皮吉
+  DNA: 迪恩诶
+  VIP: 维艾皮
+  LSPD: 艾尔艾斯皮迪
+  VCPD: 维西皮迪
+  SUV: 艾斯优维
+  CEO: 西伊欧
+  USA: 优艾斯诶
+  TV: 梯维
+  KG: 凯吉
+
+  # === 通用游戏与动作/射击缩写 ===
+  NPC: 恩皮西
+  DLC: 迪艾尔西
+  FPS: 艾夫皮艾斯
+  PVP: 皮维皮
+  PVE: 皮维伊
+  HUD: 诶奇优迪
+  BGM: 比吉艾姆
+  MVP: 艾姆维皮
+  AI: 诶艾
+  UI: 优艾
+  HP: 诶奇皮
+  MP: 艾姆皮
+  CD: 西迪
+  ID: 艾迪
+  XP: 艾克斯皮
+  KO: 凯欧
+
+  # === 硬件/平台/科技缩写 ===
+  GPU: 吉皮优
+  SSD: 艾斯艾斯迪
+  PC: 皮西
+  VR: 维阿
+  PS5: 皮艾斯五
+
+  # === 字母数字混合与特殊符号 ===
+  "C++": 西加加
+  "C#": 西夏普
+  M7: 艾姆七
+  D10: 迪十
+  M4A1: 艾姆四诶一
+  AK47: 诶凯四十七
+  MP5: 艾姆皮五
+  T恤: 梯恤
+  Y酒店: 歪酒店
+  3A: 三诶
+
+  # === 难读英文专名与域名 ===
+  Snapmatic:
+    zh: 斯纳普马蒂克
+    en: 斯纳普马蒂克
+    case_sensitive: false
+  SexyyRed:
+    zh: 塞克西雷德
+    en: 塞克西雷德
+    case_sensitive: false
+  Sexyy Red:
+    zh: 塞克西雷德
+    en: 塞克西雷德
+    case_sensitive: false
+  BigSexyy:
+    zh: 大塞克西
+    en: 大塞克西
+    case_sensitive: false
+  Bodega:
+    zh: 博德加
+    en: 博德加
+    case_sensitive: false
+  Slop.ai:
+    zh: 斯洛普点诶艾
+    en: 斯洛普点诶艾
+    case_sensitive: false

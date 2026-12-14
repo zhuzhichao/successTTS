@@ -22,6 +22,7 @@ from .v2_pron_adapter import (
 FRONTEND_DIR = Path(__file__).resolve().parent
 GLOSSARY_A_PINYIN_PATH = FRONTEND_DIR / "glossary_a_pinyin.yaml"
 GLOSSARY_B_HOMOPHONE_PATH = FRONTEND_DIR / "glossary_b_homophone.yaml"
+GLOSSARY_HYBRID_PATH = FRONTEND_DIR / "glossary_game_hybrid.yaml"
 
 BUILTIN_GLOSSARIES: Dict[str, Path] = {
     "a": GLOSSARY_A_PINYIN_PATH,
@@ -32,6 +33,9 @@ BUILTIN_GLOSSARIES: Dict[str, Path] = {
     "homophone": GLOSSARY_B_HOMOPHONE_PATH,
     "glossary_b_homophone": GLOSSARY_B_HOMOPHONE_PATH,
     "glossary_b_homophone.yaml": GLOSSARY_B_HOMOPHONE_PATH,
+    "hybrid": GLOSSARY_HYBRID_PATH,
+    "glossary_game_hybrid": GLOSSARY_HYBRID_PATH,
+    "glossary_game_hybrid.yaml": GLOSSARY_HYBRID_PATH,
 }
 
 
@@ -57,6 +61,7 @@ __all__ = [
     "FRONTEND_DIR",
     "GLOSSARY_A_PINYIN_PATH",
     "GLOSSARY_B_HOMOPHONE_PATH",
+    "GLOSSARY_HYBRID_PATH",
     "BUILTIN_GLOSSARIES",
     "DEFAULT_BPE_MODEL_PATH",
     "DEFAULT_PINYIN_VOCAB_PATH",
