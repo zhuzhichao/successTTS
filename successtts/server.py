@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 import os
 import re
 import time
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -24,8 +25,15 @@ from .engine import (
     SuccessTTSEngine,
 )
 from .frontend import resolve_glossary_path
-from .pipeline import AsyncDubbingPipeline, DubbingJob
+from .pipeline import AsyncDubbingPipeline, DubbingJob, PipelineOverloadedError
 from .profiles import HardwareProfile, PROFILES, get_profile
+
+DEFAULT_MAX_N = 8
+DEFAULT_MAX_TEXT_CHARS = 500
+DEFAULT_MAX_BATCH_ITEMS = 64
+DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+_UPLOAD_CHUNK_BYTES = 64 * 1024
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class SynthesisV2Request(BaseModel):
@@ -76,22 +84,60 @@ def cache_path_for_key(ref_cache_dir: Path, key: str) -> Path:
     return ref_cache_dir / f"{digest}_{safe_name[:96]}"
 
 
+def is_loopback_host(host: str) -> bool:
+    """Return True if ``host`` refers to a local loopback interface."""
+    normalized = (host or "").strip().lower()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    return normalized in _LOOPBACK_HOSTS
+
+
+def validate_bind_security(
+    host: str,
+    allowed_roots: Optional[Sequence[Union[str, Path]]],
+    api_token: Optional[str],
+) -> None:
+    """Refuse non-loopback binding unless both ``allowed_roots`` and ``api_token`` are set."""
+    if is_loopback_host(host):
+        return
+    has_roots = bool([r for r in (allowed_roots or ()) if str(r).strip()])
+    has_token = bool((api_token or "").strip())
+    if not has_roots or not has_token:
+        missing = []
+        if not has_roots:
+            missing.append("--allowed-root (or SUCCESSTTS_ALLOWED_ROOT)")
+        if not has_token:
+            missing.append("--api-token (or SUCCESSTTS_API_TOKEN)")
+        raise ValueError(
+            f"Refusing to start on non-loopback host '{host}' without "
+            + " and ".join(missing)
+            + "."
+        )
+
+
 def _validate_path_allowed(
     path: Path,
     allowed_roots: Sequence[Path],
     label: str = "path",
 ) -> Path:
-    """Ensure ``path`` resolves inside one of ``allowed_roots`` when an allowlist is configured."""
+    """Ensure ``path`` resolves (following all symlinks) inside one of ``allowed_roots``."""
     if not allowed_roots:
         return path
-    resolved = path.resolve(strict=False)
+    real_target = os.path.realpath(os.fspath(path))
     for root in allowed_roots:
-        if resolved.is_relative_to(root):
-            return path
+        real_root = os.path.realpath(os.fspath(root))
+        try:
+            if os.path.commonpath([real_target, real_root]) == real_root:
+                return Path(real_target)
+        except ValueError:
+            continue
     raise HTTPException(
         status_code=403,
         detail=f"{label} is outside allowed roots: {path}",
     )
+
+
+_validate_allowed_path = _validate_path_allowed
 
 
 def _resolve_audio_path(
@@ -117,14 +163,33 @@ def create_app(
     frontend_v2: Optional[bool] = None,
     glossary_path: Optional[Union[str, Path]] = None,
     allowed_roots: Optional[Sequence[Union[str, Path]]] = None,
+    host: str = "127.0.0.1",
+    api_token: Optional[str] = None,
+    max_n: int = DEFAULT_MAX_N,
+    max_text_chars: int = DEFAULT_MAX_TEXT_CHARS,
+    max_batch_items: int = DEFAULT_MAX_BATCH_ITEMS,
+    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
+    max_pending_jobs: int = 64,
+    max_consecutive_gpu_failures: int = 3,
 ) -> FastAPI:
     """Create a FastAPI application wired to ``SuccessTTSEngine`` and ``AsyncDubbingPipeline``."""
+    if max_n < 1:
+        raise ValueError(f"max_n must be >= 1, got {max_n}")
+    if max_text_chars < 1:
+        raise ValueError(f"max_text_chars must be >= 1, got {max_text_chars}")
+    if max_batch_items < 1:
+        raise ValueError(f"max_batch_items must be >= 1, got {max_batch_items}")
+    if max_upload_bytes < 1:
+        raise ValueError(f"max_upload_bytes must be >= 1, got {max_upload_bytes}")
+
     resolved_profile = get_profile(profile)
     base_dir = Path(data_root) if data_root is not None else Path(os.environ.get("SUCCESSTTS_DATA_ROOT", "."))
     ref_cache_dir = base_dir / "ref_cache"
     resolved_allowed_roots: Tuple[Path, ...] = tuple(
-        Path(root).resolve(strict=False) for root in (allowed_roots or ()) if str(root).strip()
+        Path(os.path.realpath(os.fspath(root))) for root in (allowed_roots or ()) if str(root).strip()
     )
+    resolved_api_token: Optional[str] = (api_token or "").strip() or None
+    validate_bind_security(host, resolved_allowed_roots, resolved_api_token)
 
     frontend_v2_enabled = (
         bool(frontend_v2)
@@ -147,12 +212,22 @@ def create_app(
         "owns_pipeline": False,
         "ref_cache_dir": ref_cache_dir,
         "allowed_roots": resolved_allowed_roots,
+        "api_token": resolved_api_token,
+        "max_n": int(max_n),
+        "max_text_chars": int(max_text_chars),
+        "max_batch_items": int(max_batch_items),
+        "max_upload_bytes": int(max_upload_bytes),
         "frontend_v2": frontend_v2_enabled,
         "glossary_path": resolved_glossary_str,
     }
 
     if state["pipeline"] is None and state["engine"] is not None:
-        state["pipeline"] = AsyncDubbingPipeline(engine=state["engine"], profile=resolved_profile)
+        state["pipeline"] = AsyncDubbingPipeline(
+            engine=state["engine"],
+            profile=resolved_profile,
+            max_pending_jobs=max_pending_jobs,
+            max_consecutive_gpu_failures=max_consecutive_gpu_failures,
+        )
         state["owns_pipeline"] = True
 
     @asynccontextmanager
@@ -182,13 +257,44 @@ def create_app(
         eng = state["engine"]
         return eng.infer_v2_sha256 if eng is not None else ""
 
+    def _verify_api_token(authorization: Optional[str]) -> None:
+        expected = state["api_token"]
+        if not expected:
+            return
+        auth_header = authorization if isinstance(authorization, str) else ""
+        if not auth_header.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+        provided = auth_header[len("Bearer "):]
+        if not hmac.compare_digest(provided, expected):
+            raise HTTPException(status_code=401, detail="Invalid API token")
+
+    def _validate_request_text(text: str) -> None:
+        if len(text) > state["max_text_chars"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"text length ({len(text)}) exceeds max_text_chars ({state['max_text_chars']})",
+            )
+        try:
+            resolved_profile.validate_text(text)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/health")
     def health() -> Any:
         pipe = state["pipeline"]
         gpu_alive = pipe.is_gpu_alive if pipe is not None else True
+        healthy = pipe.is_healthy if pipe is not None else True
+        consecutive_failures = pipe.consecutive_gpu_failures if pipe is not None else 0
+        max_failures = pipe.max_consecutive_gpu_failures if pipe is not None else 3
+        pending_jobs = pipe.pending_jobs if pipe is not None else 0
+        max_pending = pipe.max_pending_jobs if pipe is not None else 64
         payload: Dict[str, Any] = {
-            "status": "healthy" if gpu_alive else "unhealthy",
+            "status": "healthy" if healthy else "unhealthy",
             "gpu_alive": gpu_alive,
+            "consecutive_gpu_failures": consecutive_failures,
+            "max_consecutive_gpu_failures": max_failures,
+            "pending_jobs": pending_jobs,
+            "max_pending_jobs": max_pending,
             "engine": "successTTS",
             "model_type": "IndexTTS2",
             "profile": resolved_profile.name,
@@ -200,20 +306,39 @@ def create_app(
             "frontend_v2": state["frontend_v2"],
             "glossary_path": state["glossary_path"],
         }
-        if not gpu_alive:
-            fatal_err = pipe.fatal_error if pipe is not None else None
-            payload["fatal_error"] = str(fatal_err or "GPU consumer thread is not alive")
+        if not healthy:
+            reason = (
+                pipe.unhealthy_reason
+                if pipe is not None and pipe.unhealthy_reason
+                else "GPU consumer thread is not alive"
+            )
+            payload["reason"] = reason
+            payload["fatal_error"] = reason
             return JSONResponse(status_code=503, content=payload)
         return payload
 
     @app.post("/v1/upload_audio")
-    def upload_audio(full_path: str = Form(...), audio: UploadFile = File(...)) -> Dict[str, str]:
+    def upload_audio(
+        full_path: str = Form(...),
+        audio: UploadFile = File(...),
+        authorization: Optional[str] = Header(default=None),
+    ) -> Dict[str, str]:
+        _verify_api_token(authorization)
         ref_cache_dir.mkdir(parents=True, exist_ok=True)
         destination = cache_path_for_key(ref_cache_dir, full_path)
         temporary = destination.with_suffix(destination.suffix + ".part")
+        limit = state["max_upload_bytes"]
+        chunk_size = min(_UPLOAD_CHUNK_BYTES, limit + 1)
+        total_bytes = 0
         try:
             with temporary.open("wb") as output:
-                while chunk := audio.file.read(1024 * 1024):
+                while chunk := audio.file.read(chunk_size):
+                    total_bytes += len(chunk)
+                    if total_bytes > limit:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Uploaded audio exceeds maximum allowed size of {limit} bytes",
+                        )
                     output.write(chunk)
             temporary.replace(destination)
         finally:
@@ -223,40 +348,47 @@ def create_app(
         return {"original_file": full_path, "stored_file": str(destination)}
 
     @app.post("/v2/synthesize")
-    def synthesize_v2(request: SynthesisV2Request) -> Response:
+    def synthesize_v2(
+        request: SynthesisV2Request,
+        authorization: Optional[str] = Header(default=None),
+    ) -> Response:
+        _verify_api_token(authorization)
         if not request.text or not request.text.strip():
             raise HTTPException(status_code=400, detail="text is required")
         if not request.audio_path:
             raise HTTPException(status_code=400, detail="audio_path is required")
 
-        try:
-            resolved_profile.validate_text(request.text)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _validate_request_text(request.text)
 
         reference = _resolve_audio_path(ref_cache_dir, request.audio_path, resolved_allowed_roots)
         pipe = _get_pipeline()
         try:
             out = pipe.submit(DubbingJob(text=request.text, spk_audio_prompt=str(reference))).result()
             return Response(content=out.wav_bytes, media_type="audio/wav")
+        except PipelineOverloadedError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
         except HTTPException:
             raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/v3/synthesize")
-    def synthesize_v3(request: SynthesisV3Request) -> Dict[str, Any]:
+    def synthesize_v3(
+        request: SynthesisV3Request,
+        authorization: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _verify_api_token(authorization)
         if not request.text or not request.text.strip():
             raise HTTPException(status_code=400, detail="text is required")
         if not request.audio_path:
             raise HTTPException(status_code=400, detail="audio_path is required")
-        if request.n < 1:
-            raise HTTPException(status_code=400, detail="n must be at least 1")
+        if request.n < 1 or request.n > state["max_n"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"n must be between 1 and {state['max_n']}",
+            )
 
-        try:
-            resolved_profile.validate_text(request.text)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _validate_request_text(request.text)
 
         reference = _resolve_audio_path(ref_cache_dir, request.audio_path, resolved_allowed_roots)
         emotion_reference = (
@@ -285,6 +417,8 @@ def create_app(
 
         try:
             outputs = pipe.run_batch(jobs)
+        except PipelineOverloadedError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
@@ -293,11 +427,23 @@ def create_app(
         infer_sha = _infer_v2_sha256()
         candidates = []
         sr = DEFAULT_SAMPLING_RATE
+        aggregated_warnings: List[str] = []
+        seen_warnings: set[str] = set()
         for idx, out in enumerate(outputs):
             sr = out.sampling_rate
             evidence = dict(out.save_evidence or {})
             evidence["infer_v2_sha256"] = evidence.get("infer_v2_sha256", infer_sha)
             evidence["policy_id"] = evidence.get("policy_id") or SAVE_POLICY_ID
+            item_warnings = list(
+                out.frontend_warnings
+                if getattr(out, "frontend_warnings", None)
+                else (evidence.get("frontend_warnings") or [])
+            )
+            evidence["frontend_warnings"] = list(item_warnings)
+            for w in item_warnings:
+                if w not in seen_warnings:
+                    seen_warnings.add(w)
+                    aggregated_warnings.append(w)
             candidates.append(
                 {
                     "index": idx,
@@ -306,6 +452,7 @@ def create_app(
                     "seed": out.seed,
                     "save_policy": evidence,
                     "save_evidence": evidence,
+                    "frontend_warnings": item_warnings,
                 }
             )
 
@@ -317,10 +464,30 @@ def create_app(
             "infer_v2_sha256": infer_sha,
             "save_policy_id": SAVE_POLICY_ID,
             "profile": resolved_profile.name,
+            "frontend_warnings": aggregated_warnings,
         }
 
     @app.post("/v4/batch")
-    def synthesize_v4_batch(request: BatchSynthesisRequest) -> Dict[str, Any]:
+    def synthesize_v4_batch(
+        request: BatchSynthesisRequest,
+        authorization: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _verify_api_token(authorization)
+        if len(request.items) < 1 or len(request.items) > state["max_batch_items"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"items count ({len(request.items)}) must be between 1 and {state['max_batch_items']}",
+            )
+        for idx, item in enumerate(request.items):
+            if len(item.text) > state["max_text_chars"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"items[{idx}].text length ({len(item.text)}) "
+                        f"exceeds max_text_chars ({state['max_text_chars']})"
+                    ),
+                )
+
         started = time.perf_counter()
         pipe = _get_pipeline()
 
@@ -355,12 +522,15 @@ def create_app(
                     output_path=item.output_path,
                 )
                 submitted.append((idx, job_id, pipe.submit(job)))
+            except PipelineOverloadedError as exc:
+                raise HTTPException(status_code=429, detail=str(exc)) from exc
             except HTTPException as exc:
                 results[idx] = {
                     "ok": False,
                     "index": idx,
                     "job_id": job_id,
                     "error": str(exc.detail),
+                    "frontend_warnings": [],
                 }
             except Exception as exc:
                 results[idx] = {
@@ -368,15 +538,24 @@ def create_app(
                     "index": idx,
                     "job_id": job_id,
                     "error": str(exc),
+                    "frontend_warnings": [],
                 }
 
         infer_sha = _infer_v2_sha256()
+        batch_warnings: List[str] = []
         for idx, job_id, fut in submitted:
             try:
                 out = fut.result()
                 evidence = dict(out.save_evidence or {})
                 evidence["infer_v2_sha256"] = evidence.get("infer_v2_sha256", infer_sha)
                 evidence["policy_id"] = evidence.get("policy_id") or SAVE_POLICY_ID
+                item_warnings = list(
+                    out.frontend_warnings
+                    if getattr(out, "frontend_warnings", None)
+                    else (evidence.get("frontend_warnings") or [])
+                )
+                evidence["frontend_warnings"] = list(item_warnings)
+                batch_warnings.extend(item_warnings)
                 results[idx] = {
                     "ok": True,
                     "index": idx,
@@ -387,6 +566,7 @@ def create_app(
                     "seed": out.seed,
                     "output_path": out.output_path,
                     "save_evidence": evidence,
+                    "frontend_warnings": item_warnings,
                     "timings": out.timings,
                 }
             except Exception as exc:
@@ -395,6 +575,7 @@ def create_app(
                     "index": idx,
                     "job_id": job_id,
                     "error": str(exc),
+                    "frontend_warnings": [],
                 }
 
         final_results = [r for r in results if r is not None]
@@ -404,6 +585,7 @@ def create_app(
             "succeeded": succeeded,
             "failed": len(final_results) - succeeded,
             "results": final_results,
+            "frontend_warnings": batch_warnings,
             "elapsed": time.perf_counter() - started,
             "profile": resolved_profile.name,
             "save_policy_id": SAVE_POLICY_ID,
@@ -482,12 +664,67 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override profile.micro_batch_size for single-process GPU micro-batching (e.g., 1, 2, 4).",
     )
+    parser.add_argument(
+        "--api-token",
+        default=os.environ.get("SUCCESSTTS_API_TOKEN", "") or None,
+        help="Optional Bearer API token (env: SUCCESSTTS_API_TOKEN). Required when binding to non-loopback host.",
+    )
+    parser.add_argument(
+        "--max-n",
+        type=int,
+        default=DEFAULT_MAX_N,
+        help=f"Maximum candidate count n for /v3/synthesize (default: {DEFAULT_MAX_N}).",
+    )
+    parser.add_argument(
+        "--max-text-chars",
+        type=int,
+        default=DEFAULT_MAX_TEXT_CHARS,
+        help=f"Maximum input text length in characters (default: {DEFAULT_MAX_TEXT_CHARS}).",
+    )
+    parser.add_argument(
+        "--max-batch-items",
+        type=int,
+        default=DEFAULT_MAX_BATCH_ITEMS,
+        help=f"Maximum items per /v4/batch request (default: {DEFAULT_MAX_BATCH_ITEMS}).",
+    )
+    parser.add_argument(
+        "--max-upload-bytes",
+        type=int,
+        default=DEFAULT_MAX_UPLOAD_BYTES,
+        help=f"Maximum upload size in bytes for /v1/upload_audio (default: {DEFAULT_MAX_UPLOAD_BYTES}).",
+    )
+    parser.add_argument(
+        "--max-pending-jobs",
+        type=int,
+        default=64,
+        help="Maximum pending jobs in AsyncDubbingPipeline before returning HTTP 429 (default: 64).",
+    )
+    parser.add_argument(
+        "--max-consecutive-gpu-failures",
+        type=int,
+        default=3,
+        help="Consecutive GPU runtime errors before /health returns 503 (default: 3).",
+    )
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> None:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    allowed_roots: List[str] = []
+    if args.allowed_root:
+        allowed_roots.extend(args.allowed_root)
+    else:
+        env_roots = os.environ.get("SUCCESSTTS_ALLOWED_ROOT", "").strip()
+        if env_roots:
+            allowed_roots.extend(r for r in env_roots.split(os.pathsep) if r.strip())
+
+    api_token: Optional[str] = (args.api_token or "").strip() or None
+    try:
+        validate_bind_security(args.host, allowed_roots, api_token)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     if not args.model_dir:
         raise SystemExit("--model-dir (or SUCCESSTTS_MODEL_DIR) is required to start the server.")
@@ -508,13 +745,6 @@ def main(argv: Optional[List[str]] = None) -> None:
         glossary_path=args.glossary_path,
         pinyin_vocab_path=args.pinyin_vocab_path,
     )
-    allowed_roots: List[str] = []
-    if args.allowed_root:
-        allowed_roots.extend(args.allowed_root)
-    else:
-        env_roots = os.environ.get("SUCCESSTTS_ALLOWED_ROOT", "").strip()
-        if env_roots:
-            allowed_roots.extend(r for r in env_roots.split(os.pathsep) if r.strip())
 
     app = create_app(
         profile=profile,
@@ -523,6 +753,14 @@ def main(argv: Optional[List[str]] = None) -> None:
         frontend_v2=engine.frontend_v2,
         glossary_path=engine.glossary_path,
         allowed_roots=allowed_roots or None,
+        host=args.host,
+        api_token=api_token,
+        max_n=args.max_n,
+        max_text_chars=args.max_text_chars,
+        max_batch_items=args.max_batch_items,
+        max_upload_bytes=args.max_upload_bytes,
+        max_pending_jobs=args.max_pending_jobs,
+        max_consecutive_gpu_failures=args.max_consecutive_gpu_failures,
     )
     print(
         f"successTTS server starting on {args.host}:{args.port} "
