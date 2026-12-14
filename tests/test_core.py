@@ -45,7 +45,7 @@ class TestComplianceFiles(unittest.TestCase):
     def test_readme_contains_clause_4_1_a_notice(self) -> None:
         readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn(NON_ENDORSEMENT_STATEMENT, readme_text)
-        for profile_name in ("pc_16g", "handheld_8g", "colab_l4_trt"):
+        for profile_name in ("pc_16g", "handheld_8g", "colab_l4_pytorch"):
             self.assertIn(profile_name, readme_text)
 
 
@@ -60,7 +60,7 @@ class TestHardwareProfiles(unittest.TestCase):
         self.assertEqual(p.cache_size, 64)
         self.assertEqual(p.recommended_workers, 1)
         self.assertEqual(p.prefetch_size, 8)
-        self.assertFalse(p.lowvram_offload)
+        self.assertEqual(p.micro_batch_size, 2)
         self.assertIsNone(p.max_chars)
         # Long line allowed on pc_16g
         p.validate_text("这是一段超过二十五个字的测试游戏角色长台词，用于在十六G显存桌面端进行验证。")
@@ -75,7 +75,7 @@ class TestHardwareProfiles(unittest.TestCase):
         self.assertEqual(p.cache_size, 16)
         self.assertEqual(p.recommended_workers, 1)
         self.assertEqual(p.prefetch_size, 2)
-        self.assertFalse(p.lowvram_offload)
+        self.assertEqual(p.micro_batch_size, 1)
         self.assertEqual(p.max_chars, 25)
 
         # Exactly 25 chars should pass
@@ -93,19 +93,20 @@ class TestHardwareProfiles(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.validate_text("   ")
 
-    def test_colab_l4_trt_profile(self) -> None:
-        p = get_profile("colab_l4_trt")
-        self.assertEqual(p.backend, "trt")
+    def test_colab_l4_pytorch_profile(self) -> None:
+        p = get_profile("colab_l4_pytorch")
+        self.assertEqual(p.backend, "pytorch")
         self.assertTrue(p.use_fp16)
-        self.assertEqual(p.num_beams, 3)
+        self.assertTrue(p.s2mel_fp16)
+        self.assertEqual(p.num_beams, 1)
         self.assertEqual(p.cache_size, 64)
-        self.assertEqual(p.max_batch_size, 4)
-        self.assertEqual(p.prefetch_size, 6)
+        self.assertEqual(p.micro_batch_size, 4)
+        self.assertEqual(p.prefetch_size, 8)
 
     def test_unknown_profile_raises(self) -> None:
         with self.assertRaises(KeyError):
             get_profile("nonexistent_gpu")
-        self.assertEqual(set(PROFILES.keys()), {"pc_16g", "handheld_8g", "colab_l4_trt"})
+        self.assertEqual(set(PROFILES.keys()), {"pc_16g", "handheld_8g", "colab_l4_pytorch"})
 
 
 class TestEngineUtilities(unittest.TestCase):

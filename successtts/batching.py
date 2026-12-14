@@ -6,7 +6,7 @@ without modifying upstream ``indextts`` code and without quality degradation.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Generic, List, Optional, Sequence, Tuple, TypeVar
+from typing import Any, Callable, Generic, List, Optional, Sequence, Tuple, TypeVar, Union
 
 T = TypeVar("T")
 
@@ -240,11 +240,20 @@ def pad_cond_embeddings(embs: Sequence[Any]) -> Tuple[Any, Any]:
     return padded, cond_lengths
 
 
-def extract_code_lengths(codes: Any, stop_mel_token: int) -> Tuple[Any, Any]:
+def extract_code_lengths(
+    codes: Any,
+    stop_mel_token: int,
+    return_hit_max: bool = False,
+) -> Union[Tuple[Any, Any], Tuple[Any, Any, List[bool]]]:
     """Extract per-sample valid mel code lengths before the first ``stop_mel_token``.
 
+    Raises:
+        RuntimeError: If any sample generates 0 valid mel codes (immediate stop token).
+
     Returns:
-        ``(trimmed_codes [B, max_code_len], code_lens [B])``
+        ``(trimmed_codes [B, max_code_len], code_lens [B])`` when ``return_hit_max=False``,
+        or ``(trimmed_codes, code_lens, hit_max_flags)`` when ``return_hit_max=True``,
+        where ``hit_max_flags[b]`` is True if ``stop_mel_token`` did not appear in row ``b``.
     """
     import torch
 
@@ -252,12 +261,17 @@ def extract_code_lengths(codes: Any, stop_mel_token: int) -> Tuple[Any, Any]:
         raise ValueError(f"Expected 2D codes tensor (B, T), got shape {tuple(codes.shape)}")
 
     code_lens_list: List[int] = []
+    hit_max_flags: List[bool] = []
     max_code_len = 0
     for b in range(codes.shape[0]):
         row = codes[b]
         stop_positions = (row == stop_mel_token).nonzero(as_tuple=False)
-        code_len = int(stop_positions[0, 0].item()) if stop_positions.numel() > 0 else int(row.shape[0])
+        hit_max = stop_positions.numel() == 0
+        code_len = int(row.shape[0]) if hit_max else int(stop_positions[0, 0].item())
+        if code_len == 0:
+            raise RuntimeError("Empty mel codes generated (code_len=0)")
         code_lens_list.append(code_len)
+        hit_max_flags.append(hit_max)
         if code_len > max_code_len:
             max_code_len = code_len
 
@@ -269,6 +283,8 @@ def extract_code_lengths(codes: Any, stop_mel_token: int) -> Tuple[Any, Any]:
             # stop_mel_token in shorter batch rows causes an out-of-bounds GPU lookup (HSA exception).
             trimmed[b, code_len:] = 0
     code_lens = torch.tensor(code_lens_list, dtype=torch.long, device=codes.device)
+    if return_hit_max:
+        return trimmed, code_lens, hit_max_flags
     return trimmed, code_lens
 
 

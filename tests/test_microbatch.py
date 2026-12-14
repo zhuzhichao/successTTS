@@ -391,7 +391,7 @@ class TestEngineSynthesizeBatchMock(unittest.TestCase):
             SynthesisParams(text="今天天气真不错啊", spk_audio_prompt="/tmp/mock_spk_1.wav", emo_alpha=0.5, seed=2, diffusion_steps=3),
             SynthesisParams(text="出发吧兄弟", spk_audio_prompt="/tmp/mock_spk_2.wav", emo_alpha=1.0, seed=3, diffusion_steps=3),
         ]
-        results = engine.synthesize_batch(batch_params)
+        results = engine.synthesize_batch(batch_params, max_batch_size=4)
         self.assertEqual(len(results), 3)
 
         # Verify true batching occurred in GPT + CFM, while length_regulator & BigVGAN ran strictly per-sample (B=1)
@@ -487,8 +487,8 @@ class TestAsyncPipelineMicroBatching(unittest.TestCase):
         self.assertTrue(all(1 <= sz <= 4 for sz in observed_batch_sizes), f"Exceeded B=4: {observed_batch_sizes}")
 
     def test_profile_and_server_cli_micro_batch_size(self) -> None:
-        self.assertEqual(get_profile("pc_16g").micro_batch_size, 4)
-        self.assertEqual(get_profile("colab_l4_trt").micro_batch_size, 4)
+        self.assertEqual(get_profile("pc_16g").micro_batch_size, 2)
+        self.assertEqual(get_profile("colab_l4_pytorch").micro_batch_size, 4)
         parser = server_mod.build_arg_parser()
         args = parser.parse_args(["--profile", "pc_16g", "--micro-batch-size", "4"])
         self.assertEqual(args.micro_batch_size, 4)

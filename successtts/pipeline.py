@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -24,6 +25,7 @@ from .engine import (
 from .profiles import HardwareProfile, get_profile
 
 _SENTINEL = object()
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -40,6 +42,7 @@ class DubbingJob:
     num_beams: Optional[int] = None
     diffusion_steps: Optional[int] = None
     seed: int = 0
+    strict_deterministic: bool = False
     interval_silence_ms: int = 200
     output_path: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -55,6 +58,7 @@ class DubbingJob:
             num_beams=self.num_beams,
             diffusion_steps=self.diffusion_steps,
             seed=self.seed,
+            strict_deterministic=self.strict_deterministic,
             interval_silence_ms=self.interval_silence_ms,
             output_path=self.output_path,
         )
@@ -166,6 +170,9 @@ class AsyncDubbingPipeline:
         self._state_lock = threading.Lock()
         self._closed = False
         self._shutdown_done = False
+        self._gpu_alive = True
+        self._fatal_error: Optional[Exception] = None
+        self._in_flight_futures: Set["Future[DubbingOutput]"] = set()
 
         self._prefetch_executor = ThreadPoolExecutor(
             max_workers=self.prefetch_workers,
@@ -186,6 +193,28 @@ class AsyncDubbingPipeline:
         )
         self._gpu_thread.start()
 
+    @property
+    def is_gpu_alive(self) -> bool:
+        """Return True if the dedicated GPU consumer thread is healthy and alive."""
+        with self._state_lock:
+            return self._gpu_alive and self._gpu_thread.is_alive()
+
+    @property
+    def fatal_error(self) -> Optional[Exception]:
+        """Return the unrecoverable exception that terminated the GPU consumer thread, if any."""
+        with self._state_lock:
+            return self._fatal_error
+
+    @staticmethod
+    def _release_gpu_cache_if_available() -> None:
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
     def _default_prefetch(self, job: DubbingJob) -> Dict[str, Any]:
         if self.engine is not None:
             return self.engine.prepare_cpu_inputs(
@@ -198,14 +227,16 @@ class AsyncDubbingPipeline:
 
     def _default_backend(self, job: DubbingJob, prepared: Dict[str, Any]) -> Dict[str, Any]:
         assert self.engine is not None
+        extra_ev: Dict[str, Any] = {}
         raw_segments, timings = self.engine.synthesize_raw_segments(
-            job.to_synthesis_params(), preloaded=prepared
+            job.to_synthesis_params(), preloaded=prepared, evidence_out=extra_ev
         )
         return {
             "segments": raw_segments,
             "sampling_rate": DEFAULT_SAMPLING_RATE,
             "timings": timings,
             "infer_v2_sha256": self.engine.infer_v2_sha256,
+            "extra_evidence": extra_ev,
         }
 
     def _default_backend_batch(
@@ -214,15 +245,19 @@ class AsyncDubbingPipeline:
     ) -> List[Dict[str, Any]]:
         assert self.engine is not None
         prepared_batch = [(job.to_synthesis_params(), prepared) for job, prepared in batch_items]
-        raw_results = self.engine.synthesize_raw_segments_batch(prepared_batch)
+        extra_evs: List[Dict[str, Any]] = []
+        raw_results = self.engine.synthesize_raw_segments_batch(
+            prepared_batch, max_batch_size=self.micro_batch_size, evidences_out=extra_evs
+        )
         return [
             {
                 "segments": raw_segments,
                 "sampling_rate": DEFAULT_SAMPLING_RATE,
                 "timings": timings,
                 "infer_v2_sha256": self.engine.infer_v2_sha256,
+                "extra_evidence": extra_evs[idx] if idx < len(extra_evs) else {},
             }
-            for raw_segments, timings in raw_results
+            for idx, (raw_segments, timings) in enumerate(raw_results)
         ]
 
     @staticmethod
@@ -237,6 +272,8 @@ class AsyncDubbingPipeline:
     @staticmethod
     def _item_compat_key(entry: Tuple[DubbingJob, Dict[str, Any], Any, float, float]) -> Tuple[Any, ...]:
         job = entry[0]
+        if job.strict_deterministic:
+            return ("strict", id(job))
         return (job.num_beams, job.cfg_rate, job.repetition_penalty, job.diffusion_steps)
 
     def _default_encode(self, job: DubbingJob, raw_result: Any) -> Tuple[bytes, int, float, Dict[str, Any]]:
@@ -250,10 +287,13 @@ class AsyncDubbingPipeline:
 
         infer_sha = self.engine.infer_v2_sha256 if self.engine is not None else ""
         sampling_rate = DEFAULT_SAMPLING_RATE
+        extra_evidence: Dict[str, Any] = {}
         if isinstance(raw_result, dict):
             segments = raw_result["segments"]
             sampling_rate = int(raw_result.get("sampling_rate", DEFAULT_SAMPLING_RATE))
             infer_sha = raw_result.get("infer_v2_sha256", infer_sha)
+            if isinstance(raw_result.get("extra_evidence"), dict):
+                extra_evidence = dict(raw_result["extra_evidence"])
         elif isinstance(raw_result, tuple) and len(raw_result) >= 2 and isinstance(raw_result[1], int):
             segments = raw_result[0]
             sampling_rate = int(raw_result[1])
@@ -271,6 +311,8 @@ class AsyncDubbingPipeline:
         )
         if infer_sha:
             evidence["infer_v2_sha256"] = infer_sha
+        if extra_evidence:
+            evidence.update(extra_evidence)
         wav_bytes = encode_pcm16_wav_bytes(pcm16, sampling_rate=sampling_rate)
         duration = pcm16.shape[0] / float(sampling_rate) if sampling_rate > 0 else 0.0
         return wav_bytes, sampling_rate, duration, evidence
@@ -279,11 +321,20 @@ class AsyncDubbingPipeline:
         t0 = time.perf_counter()
         try:
             prepared = self._prefetch_fn(job)
-        except BaseException as exc:
+        except Exception as exc:
             if not future.done():
                 future.set_exception(exc)
             return
         t_prefetch = time.perf_counter() - t0
+        with self._state_lock:
+            gpu_alive = self._gpu_alive
+            fatal_err = self._fatal_error
+        if not gpu_alive:
+            if not future.done():
+                future.set_exception(
+                    fatal_err if fatal_err is not None else RuntimeError("GPU consumer thread is not alive.")
+                )
+            return
         self._gpu_queue.put((job, prepared, future, t_submit, t_prefetch))
 
     def _run_single_gpu_item(self, entry: Tuple[DubbingJob, Dict[str, Any], "Future[DubbingOutput]", float, float]) -> None:
@@ -291,7 +342,7 @@ class AsyncDubbingPipeline:
         t0 = time.perf_counter()
         try:
             raw_result = self._backend_fn(job, prepared)
-        except BaseException as exc:
+        except Exception as exc:
             if not future.done():
                 future.set_exception(exc)
             self._gpu_queue.task_done()
@@ -300,7 +351,56 @@ class AsyncDubbingPipeline:
         self._gpu_queue.task_done()
         self._encode_queue.put((job, raw_result, future, t_submit, t_prefetch, t_gpu))
 
+    def _fail_all_pending_futures(
+        self,
+        exc: Exception,
+        pending: List[Tuple[DubbingJob, Dict[str, Any], "Future[DubbingOutput]", float, float]],
+    ) -> None:
+        for entry in pending:
+            fut = entry[2]
+            if not fut.done():
+                fut.set_exception(exc)
+            try:
+                self._gpu_queue.task_done()
+            except ValueError:
+                pass
+        pending.clear()
+
+        while True:
+            try:
+                queued = self._gpu_queue.get_nowait()
+            except queue.Empty:
+                break
+            if queued is not _SENTINEL:
+                fut = queued[2]
+                if not fut.done():
+                    fut.set_exception(exc)
+            try:
+                self._gpu_queue.task_done()
+            except ValueError:
+                pass
+
+        with self._state_lock:
+            remaining = list(self._in_flight_futures)
+        for fut in remaining:
+            if not fut.done():
+                fut.set_exception(exc)
+
     def _gpu_loop(self) -> None:
+        pending: List[Tuple[DubbingJob, Dict[str, Any], "Future[DubbingOutput]", float, float]] = []
+        try:
+            self._gpu_loop_inner(pending)
+        except Exception as exc:
+            logger.exception("Fatal unrecoverable error in GPU consumer thread; marking pipeline unhealthy.")
+            with self._state_lock:
+                self._gpu_alive = False
+                self._fatal_error = exc
+            self._fail_all_pending_futures(exc, pending)
+
+    def _gpu_loop_inner(
+        self,
+        pending: List[Tuple[DubbingJob, Dict[str, Any], "Future[DubbingOutput]", float, float]],
+    ) -> None:
         if self.micro_batch_size <= 1 or self._backend_batch_fn is None:
             while True:
                 item = self._gpu_queue.get()
@@ -310,7 +410,6 @@ class AsyncDubbingPipeline:
                 self._run_single_gpu_item(item)
             return
 
-        pending: List[Tuple[DubbingJob, Dict[str, Any], "Future[DubbingOutput]", float, float]] = []
         saw_sentinel = False
         max_buffer = max(self.micro_batch_size * 2, self.prefetch_size)
 
@@ -346,6 +445,8 @@ class AsyncDubbingPipeline:
                 continue
 
             t0 = time.perf_counter()
+            batch_failed = False
+            raw_results: Optional[List[Any]] = None
             try:
                 batch_inputs = [(entry[0], entry[1]) for entry in batch]
                 raw_results = list(self._backend_batch_fn(batch_inputs))
@@ -353,12 +454,23 @@ class AsyncDubbingPipeline:
                     raise RuntimeError(
                         f"backend_batch_fn returned {len(raw_results)} results for batch of size {len(batch)}"
                     )
-            except BaseException:
-                # Isolate faults: replay each item individually so one bad job never kills siblings
+            except Exception:
+                logger.exception(
+                    "Micro-batch inference failed (batch_size=%d); releasing batch references and replaying items individually.",
+                    len(batch),
+                )
+                batch_failed = True
+                raw_results = None
+
+            if batch_failed:
+                # Exit except block before clearing CUDA cache & replaying so exception traceback
+                # does not pin failed batch GPU tensors in memory.
+                self._release_gpu_cache_if_available()
                 for entry in batch:
                     self._run_single_gpu_item(entry)
                 continue
 
+            assert raw_results is not None
             t_gpu = (time.perf_counter() - t0) / float(len(batch))
             for entry, raw_result in zip(batch, raw_results):
                 job, _prepared, future, t_submit, t_prefetch = entry
@@ -407,7 +519,7 @@ class AsyncDubbingPipeline:
                 )
                 if not future.done():
                     future.set_result(output)
-            except BaseException as exc:
+            except Exception as exc:
                 if not future.done():
                     future.set_exception(exc)
             finally:
@@ -418,7 +530,18 @@ class AsyncDubbingPipeline:
         with self._state_lock:
             if self._closed:
                 raise RuntimeError("AsyncDubbingPipeline has been shut down.")
+            if not self._gpu_alive:
+                raise RuntimeError(
+                    f"AsyncDubbingPipeline GPU consumer thread is not alive: {self._fatal_error}"
+                )
             future: Future[DubbingOutput] = Future()
+            self._in_flight_futures.add(future)
+
+            def _cleanup(f: "Future[DubbingOutput]") -> None:
+                with self._state_lock:
+                    self._in_flight_futures.discard(f)
+
+            future.add_done_callback(_cleanup)
             t_submit = time.perf_counter()
             self._prefetch_executor.submit(self._prefetch_task, job, future, t_submit)
             return future
@@ -435,14 +558,16 @@ class AsyncDubbingPipeline:
                 return
             self._closed = True
             self._shutdown_done = True
+            gpu_alive = self._gpu_alive
 
         # Stage 1: finish all prefetches so nothing else will enqueue into _gpu_queue
         self._prefetch_executor.shutdown(wait=wait)
 
-        # Stage 2: signal GPU thread to stop and join it
-        self._gpu_queue.put(_SENTINEL)
-        if wait:
-            self._gpu_thread.join()
+        # Stage 2: signal GPU thread to stop and join it (avoid blocking if GPU thread already crashed)
+        if gpu_alive and self._gpu_thread.is_alive():
+            self._gpu_queue.put(_SENTINEL)
+            if wait:
+                self._gpu_thread.join()
 
         # Stage 3: signal all encode workers to stop and join executor
         for _ in range(self.encode_workers):

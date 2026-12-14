@@ -10,11 +10,11 @@ import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from .engine import (
@@ -37,8 +37,9 @@ class SynthesisV3Request(BaseModel):
     text: Optional[str] = None
     audio_path: Optional[str] = None
     emo_audio_path: Optional[str] = None
-    emo_alpha: float = 0.8
+    emo_alpha: Optional[float] = None
     seed: int = 0
+    strict_deterministic: bool = False
     target_duration: Optional[float] = None
     n: int = 1
     cfg_rate: Optional[float] = None
@@ -56,6 +57,7 @@ class BatchItemRequest(BaseModel):
     repetition_penalty: Optional[float] = None
     num_beams: Optional[int] = None
     seed: int = 0
+    strict_deterministic: bool = False
     output_path: Optional[str] = None
 
 
@@ -73,11 +75,34 @@ def cache_path_for_key(ref_cache_dir: Path, key: str) -> Path:
     return ref_cache_dir / f"{digest}_{safe_name[:96]}"
 
 
-def _resolve_audio_path(ref_cache_dir: Path, audio_key: str) -> Path:
+def _validate_path_allowed(
+    path: Path,
+    allowed_roots: Sequence[Path],
+    label: str = "path",
+) -> Path:
+    """Ensure ``path`` resolves inside one of ``allowed_roots`` when an allowlist is configured."""
+    if not allowed_roots:
+        return path
+    resolved = path.resolve(strict=False)
+    for root in allowed_roots:
+        if resolved.is_relative_to(root):
+            return path
+    raise HTTPException(
+        status_code=403,
+        detail=f"{label} is outside allowed roots: {path}",
+    )
+
+
+def _resolve_audio_path(
+    ref_cache_dir: Path,
+    audio_key: str,
+    allowed_roots: Sequence[Path] = (),
+) -> Path:
     cached = cache_path_for_key(ref_cache_dir, audio_key)
     if cached.is_file():
         return cached
     direct = Path(audio_key)
+    _validate_path_allowed(direct, allowed_roots, label="audio_path")
     if direct.is_file():
         return direct
     raise HTTPException(status_code=400, detail=f"reference audio not found or not uploaded: {audio_key}")
@@ -90,11 +115,15 @@ def create_app(
     data_root: Optional[Union[str, Path]] = None,
     frontend_v2: Optional[bool] = None,
     glossary_path: Optional[Union[str, Path]] = None,
+    allowed_roots: Optional[Sequence[Union[str, Path]]] = None,
 ) -> FastAPI:
     """Create a FastAPI application wired to ``SuccessTTSEngine`` and ``AsyncDubbingPipeline``."""
     resolved_profile = get_profile(profile)
     base_dir = Path(data_root) if data_root is not None else Path(os.environ.get("SUCCESSTTS_DATA_ROOT", "."))
     ref_cache_dir = base_dir / "ref_cache"
+    resolved_allowed_roots: Tuple[Path, ...] = tuple(
+        Path(root).resolve(strict=False) for root in (allowed_roots or ()) if str(root).strip()
+    )
 
     frontend_v2_enabled = (
         bool(frontend_v2)
@@ -116,6 +145,7 @@ def create_app(
         "pipeline": pipeline,
         "owns_pipeline": False,
         "ref_cache_dir": ref_cache_dir,
+        "allowed_roots": resolved_allowed_roots,
         "frontend_v2": frontend_v2_enabled,
         "glossary_path": resolved_glossary_str,
     }
@@ -152,9 +182,12 @@ def create_app(
         return eng.infer_v2_sha256 if eng is not None else ""
 
     @app.get("/health")
-    def health() -> Dict[str, Any]:
-        return {
-            "status": "healthy",
+    def health() -> Any:
+        pipe = state["pipeline"]
+        gpu_alive = pipe.is_gpu_alive if pipe is not None else True
+        payload: Dict[str, Any] = {
+            "status": "healthy" if gpu_alive else "unhealthy",
+            "gpu_alive": gpu_alive,
             "engine": "successTTS",
             "model_type": "IndexTTS2",
             "profile": resolved_profile.name,
@@ -166,6 +199,11 @@ def create_app(
             "frontend_v2": state["frontend_v2"],
             "glossary_path": state["glossary_path"],
         }
+        if not gpu_alive:
+            fatal_err = pipe.fatal_error if pipe is not None else None
+            payload["fatal_error"] = str(fatal_err or "GPU consumer thread is not alive")
+            return JSONResponse(status_code=503, content=payload)
+        return payload
 
     @app.post("/v1/upload_audio")
     def upload_audio(full_path: str = Form(...), audio: UploadFile = File(...)) -> Dict[str, str]:
@@ -195,7 +233,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        reference = _resolve_audio_path(ref_cache_dir, request.audio_path)
+        reference = _resolve_audio_path(ref_cache_dir, request.audio_path, resolved_allowed_roots)
         pipe = _get_pipeline()
         try:
             out = pipe.submit(DubbingJob(text=request.text, spk_audio_prompt=str(reference))).result()
@@ -219,9 +257,9 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        reference = _resolve_audio_path(ref_cache_dir, request.audio_path)
+        reference = _resolve_audio_path(ref_cache_dir, request.audio_path, resolved_allowed_roots)
         emotion_reference = (
-            _resolve_audio_path(ref_cache_dir, request.emo_audio_path)
+            _resolve_audio_path(ref_cache_dir, request.emo_audio_path, resolved_allowed_roots)
             if request.emo_audio_path
             else None
         )
@@ -239,6 +277,7 @@ def create_app(
                 repetition_penalty=request.repetition_penalty,
                 num_beams=request.num_beams,
                 seed=request.seed + idx,
+                strict_deterministic=request.strict_deterministic,
             )
             for idx in range(request.n)
         ]
@@ -284,22 +323,24 @@ def create_app(
         started = time.perf_counter()
         pipe = _get_pipeline()
 
-        jobs: List[DubbingJob] = []
+        results: List[Optional[Dict[str, Any]]] = [None] * len(request.items)
+        submitted: List[Tuple[int, str, Any]] = []
+
         for idx, item in enumerate(request.items):
+            job_id = item.job_id or f"batch_{idx}"
             try:
                 resolved_profile.validate_text(item.text)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=f"item[{idx}]: {exc}") from exc
+                reference = _resolve_audio_path(ref_cache_dir, item.audio_path, resolved_allowed_roots)
+                emotion_reference = (
+                    _resolve_audio_path(ref_cache_dir, item.emo_audio_path, resolved_allowed_roots)
+                    if item.emo_audio_path
+                    else None
+                )
+                if item.output_path:
+                    _validate_path_allowed(Path(item.output_path), resolved_allowed_roots, label="output_path")
 
-            reference = _resolve_audio_path(ref_cache_dir, item.audio_path)
-            emotion_reference = (
-                _resolve_audio_path(ref_cache_dir, item.emo_audio_path)
-                if item.emo_audio_path
-                else None
-            )
-            jobs.append(
-                DubbingJob(
-                    job_id=item.job_id or f"batch_{idx}",
+                job = DubbingJob(
+                    job_id=job_id,
                     text=item.text,
                     spk_audio_prompt=str(reference),
                     emo_audio_prompt=str(emotion_reference) if emotion_reference else None,
@@ -308,25 +349,34 @@ def create_app(
                     repetition_penalty=item.repetition_penalty,
                     num_beams=item.num_beams,
                     seed=item.seed,
+                    strict_deterministic=item.strict_deterministic,
                     output_path=item.output_path,
                 )
-            )
-
-        try:
-            outputs = pipe.run_batch(jobs)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+                submitted.append((idx, job_id, pipe.submit(job)))
+            except HTTPException as exc:
+                results[idx] = {
+                    "ok": False,
+                    "index": idx,
+                    "job_id": job_id,
+                    "error": str(exc.detail),
+                }
+            except Exception as exc:
+                results[idx] = {
+                    "ok": False,
+                    "index": idx,
+                    "job_id": job_id,
+                    "error": str(exc),
+                }
 
         infer_sha = _infer_v2_sha256()
-        results = []
-        for idx, out in enumerate(outputs):
-            evidence = dict(out.save_evidence or {})
-            evidence["infer_v2_sha256"] = evidence.get("infer_v2_sha256", infer_sha)
-            evidence["policy_id"] = evidence.get("policy_id") or SAVE_POLICY_ID
-            results.append(
-                {
+        for idx, job_id, fut in submitted:
+            try:
+                out = fut.result()
+                evidence = dict(out.save_evidence or {})
+                evidence["infer_v2_sha256"] = evidence.get("infer_v2_sha256", infer_sha)
+                evidence["policy_id"] = evidence.get("policy_id") or SAVE_POLICY_ID
+                results[idx] = {
+                    "ok": True,
                     "index": idx,
                     "job_id": out.job_id,
                     "wav_b64": base64.b64encode(out.wav_bytes).decode("ascii"),
@@ -337,11 +387,21 @@ def create_app(
                     "save_evidence": evidence,
                     "timings": out.timings,
                 }
-            )
+            except Exception as exc:
+                results[idx] = {
+                    "ok": False,
+                    "index": idx,
+                    "job_id": job_id,
+                    "error": str(exc),
+                }
 
+        final_results = [r for r in results if r is not None]
+        succeeded = sum(1 for r in final_results if r.get("ok"))
         return {
-            "count": len(results),
-            "results": results,
+            "count": len(final_results),
+            "succeeded": succeeded,
+            "failed": len(final_results) - succeeded,
+            "results": final_results,
             "elapsed": time.perf_counter() - started,
             "profile": resolved_profile.name,
             "save_policy_id": SAVE_POLICY_ID,
@@ -359,8 +419,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="pc_16g",
         help="Hardware profile preset (default: pc_16g).",
     )
-    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0).")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=8300, help="Bind port (default: 8300).")
+    parser.add_argument(
+        "--allowed-root",
+        action="append",
+        default=None,
+        help=(
+            "Optional directory allowlist for direct audio_path/output_path access "
+            "(can be specified multiple times; env: SUCCESSTTS_ALLOWED_ROOT)."
+        ),
+    )
     parser.add_argument(
         "--model-dir",
         default=os.environ.get("SUCCESSTTS_MODEL_DIR", ""),
@@ -437,12 +506,21 @@ def main(argv: Optional[List[str]] = None) -> None:
         glossary_path=args.glossary_path,
         pinyin_vocab_path=args.pinyin_vocab_path,
     )
+    allowed_roots: List[str] = []
+    if args.allowed_root:
+        allowed_roots.extend(args.allowed_root)
+    else:
+        env_roots = os.environ.get("SUCCESSTTS_ALLOWED_ROOT", "").strip()
+        if env_roots:
+            allowed_roots.extend(r for r in env_roots.split(os.pathsep) if r.strip())
+
     app = create_app(
         profile=profile,
         engine=engine,
         data_root=args.data_root,
         frontend_v2=engine.frontend_v2,
         glossary_path=engine.glossary_path,
+        allowed_roots=allowed_roots or None,
     )
     print(
         f"successTTS server starting on {args.host}:{args.port} "

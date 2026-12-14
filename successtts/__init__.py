@@ -35,7 +35,7 @@ from .frontend import (
 )
 from .pipeline import AsyncDubbingPipeline, DubbingJob, DubbingOutput
 from .profiles import (
-    COLAB_L4_TRT_PROFILE,
+    COLAB_L4_PYTORCH_PROFILE,
     HANDHELD_8G_PROFILE,
     PC_16G_PROFILE,
     PROFILES,
@@ -54,7 +54,7 @@ __all__ = [
     "HardwareProfile",
     "PC_16G_PROFILE",
     "HANDHELD_8G_PROFILE",
-    "COLAB_L4_TRT_PROFILE",
+    "COLAB_L4_PYTORCH_PROFILE",
     "PROFILES",
     "get_profile",
     "LRUTensorCache",

@@ -39,7 +39,31 @@ from successtts.frontend import (
     normalize_pinyin_token,
 )
 
-PROD_INDEXTTS_ROOT = "/var/mnt/games2/play/_shared/dubbing/indextts/index-tts"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _find_indextts_repo() -> Path:
+    env_repo = os.environ.get("SUCCESSTTS_INDEXTTS_REPO") or os.environ.get("INDEXTTS_REPO_DIR")
+    if env_repo:
+        return Path(env_repo)
+    return REPO_ROOT.parent / "indextts" / "index-tts"
+
+
+def _find_model_file(filename: str, env_var: str) -> Path:
+    explicit = os.environ.get(env_var)
+    if explicit and Path(explicit).is_file():
+        return Path(explicit)
+    for base in (
+        os.environ.get("SUCCESSTTS_MODEL_DIR"),
+        os.environ.get("INDEXTTS_MODEL_DIR"),
+        str(_find_indextts_repo() / "checkpoints"),
+        str(REPO_ROOT / "checkpoints"),
+    ):
+        if base:
+            cand = Path(base) / filename
+            if cand.is_file():
+                return cand
+    return Path(DEFAULT_PINYIN_VOCAB_PATH if filename == "pinyin.vocab" else DEFAULT_BPE_MODEL_PATH)
 
 
 class TestFrontendAssetsAndGlossary(unittest.TestCase):
@@ -64,24 +88,27 @@ class TestFrontendAssetsAndGlossary(unittest.TestCase):
         self.assertIn("BOSS", wl_b)
 
     def test_real_pinyin_vocab_and_bpe_zero_unk(self) -> None:
-        self.assertTrue(
-            os.path.isfile(DEFAULT_PINYIN_VOCAB_PATH),
-            f"Expected real pinyin.vocab at {DEFAULT_PINYIN_VOCAB_PATH}",
-        )
-        self.assertTrue(
-            os.path.isfile(DEFAULT_BPE_MODEL_PATH),
-            f"Expected real bpe.model at {DEFAULT_BPE_MODEL_PATH}",
-        )
-        if os.path.isdir(PROD_INDEXTTS_ROOT) and PROD_INDEXTTS_ROOT not in sys.path:
-            sys.path.insert(0, PROD_INDEXTTS_ROOT)
+        pinyin_vocab_path = _find_model_file("pinyin.vocab", "SUCCESSTTS_PINYIN_VOCAB_PATH")
+        bpe_model_path = _find_model_file("bpe.model", "SUCCESSTTS_BPE_MODEL_PATH")
+        if not pinyin_vocab_path.is_file() or not bpe_model_path.is_file():
+            self.skipTest(
+                f"Local model files not available (pinyin.vocab={pinyin_vocab_path}, bpe.model={bpe_model_path})"
+            )
 
-        from indextts.utils.common import tokenize_by_CJK_char  # type: ignore
-        from sentencepiece import SentencePieceProcessor  # type: ignore
+        indextts_repo = _find_indextts_repo()
+        if indextts_repo.is_dir() and str(indextts_repo) not in sys.path:
+            sys.path.insert(0, str(indextts_repo))
 
-        pinyin_vocab = load_pinyin_vocab(DEFAULT_PINYIN_VOCAB_PATH)
+        try:
+            from indextts.utils.common import tokenize_by_CJK_char  # type: ignore
+            from sentencepiece import SentencePieceProcessor  # type: ignore
+        except ImportError as exc:
+            self.skipTest(f"Optional indextts/sentencepiece dependency not available: {exc}")
+
+        pinyin_vocab = load_pinyin_vocab(str(pinyin_vocab_path))
         self.assertEqual(len(pinyin_vocab), 1728)
 
-        sp = SentencePieceProcessor(model_file=DEFAULT_BPE_MODEL_PATH)
+        sp = SentencePieceProcessor(model_file=str(bpe_model_path))
         unk_id = sp.unk_id()
 
         # Verify every replacement in glossary A & B yields 0 <unk> and no hyphens
@@ -89,7 +116,7 @@ class TestFrontendAssetsAndGlossary(unittest.TestCase):
             adapter = V2FrontendAdapter(
                 normalizer=None,
                 sp_model=sp,
-                pinyin_vocab_path=DEFAULT_PINYIN_VOCAB_PATH,
+                pinyin_vocab_path=str(pinyin_vocab_path),
                 glossary_path=str(g_path),
             )
             for term in adapter.glossary.keys():
@@ -104,7 +131,10 @@ class TestFrontendAssetsAndGlossary(unittest.TestCase):
                 )
 
     def test_pron_compilation_glossary_safety_and_code_disambiguation(self) -> None:
-        pinyin_vocab = load_pinyin_vocab(DEFAULT_PINYIN_VOCAB_PATH)
+        pinyin_vocab_path = _find_model_file("pinyin.vocab", "SUCCESSTTS_PINYIN_VOCAB_PATH")
+        if not pinyin_vocab_path.is_file():
+            self.skipTest(f"Local pinyin.vocab not available: {pinyin_vocab_path}")
+        pinyin_vocab = load_pinyin_vocab(str(pinyin_vocab_path))
 
         # jqx+u -> v normalization
         self.assertEqual(normalize_pinyin_token("qu4"), "QV4")
@@ -144,11 +174,22 @@ class TestFrontendAssetsAndGlossary(unittest.TestCase):
 
 class TestEngineAndPipelineStage1Integration(unittest.TestCase):
     def test_engine_stage1_prefetch_with_frontend_v2_pinyin_and_homophone(self) -> None:
-        if os.path.isdir(PROD_INDEXTTS_ROOT) and PROD_INDEXTTS_ROOT not in sys.path:
-            sys.path.insert(0, PROD_INDEXTTS_ROOT)
-        from sentencepiece import SentencePieceProcessor  # type: ignore
+        pinyin_vocab_path = _find_model_file("pinyin.vocab", "SUCCESSTTS_PINYIN_VOCAB_PATH")
+        bpe_model_path = _find_model_file("bpe.model", "SUCCESSTTS_BPE_MODEL_PATH")
+        if not pinyin_vocab_path.is_file() or not bpe_model_path.is_file():
+            self.skipTest(
+                f"Local model files not available (pinyin.vocab={pinyin_vocab_path}, bpe.model={bpe_model_path})"
+            )
 
-        sp = SentencePieceProcessor(model_file=DEFAULT_BPE_MODEL_PATH)
+        indextts_repo = _find_indextts_repo()
+        if indextts_repo.is_dir() and str(indextts_repo) not in sys.path:
+            sys.path.insert(0, str(indextts_repo))
+        try:
+            from sentencepiece import SentencePieceProcessor  # type: ignore
+        except ImportError as exc:
+            self.skipTest(f"sentencepiece not available: {exc}")
+
+        sp = SentencePieceProcessor(model_file=str(bpe_model_path))
         unk_id = sp.unk_id()
 
         # Glossary A (pinyin)
@@ -157,7 +198,7 @@ class TestEngineAndPipelineStage1Integration(unittest.TestCase):
             lazy_load=True,
             frontend_v2=True,
             glossary_path="glossary_a_pinyin.yaml",
-            pinyin_vocab_path=DEFAULT_PINYIN_VOCAB_PATH,
+            pinyin_vocab_path=str(pinyin_vocab_path),
         )
         assert engine_a.frontend_adapter is not None
         engine_a.frontend_adapter.attach_model_components(sp_model=sp)
@@ -182,7 +223,7 @@ class TestEngineAndPipelineStage1Integration(unittest.TestCase):
             lazy_load=True,
             frontend_v2=True,
             glossary_path="glossary_b_homophone.yaml",
-            pinyin_vocab_path=DEFAULT_PINYIN_VOCAB_PATH,
+            pinyin_vocab_path=str(pinyin_vocab_path),
         )
         assert engine_b.frontend_adapter is not None
         engine_b.frontend_adapter.attach_model_components(sp_model=sp)
@@ -199,12 +240,15 @@ class TestEngineAndPipelineStage1Integration(unittest.TestCase):
         self.assertNotIn(unk_id, token_ids_b)
 
     def test_async_pipeline_stage1_runs_frontend_v2_natively(self) -> None:
+        pinyin_vocab_path = _find_model_file("pinyin.vocab", "SUCCESSTTS_PINYIN_VOCAB_PATH")
+        if not pinyin_vocab_path.is_file():
+            self.skipTest(f"Local pinyin.vocab not available: {pinyin_vocab_path}")
         engine = SuccessTTSEngine(
             profile="pc_16g",
             lazy_load=True,
             frontend_v2=True,
             glossary_path="glossary_b_homophone.yaml",
-            pinyin_vocab_path=DEFAULT_PINYIN_VOCAB_PATH,
+            pinyin_vocab_path=str(pinyin_vocab_path),
         )
         observed_prepared: Dict[str, Dict[str, Any]] = {}
 
@@ -240,6 +284,9 @@ class TestEngineAndPipelineStage1Integration(unittest.TestCase):
         self.assertIn("MAIN", observed_prepared["j2"]["text"])
 
     def test_server_cli_and_health_expose_frontend_v2_config(self) -> None:
+        pinyin_vocab_path = _find_model_file("pinyin.vocab", "SUCCESSTTS_PINYIN_VOCAB_PATH")
+        if not pinyin_vocab_path.is_file():
+            self.skipTest(f"Local pinyin.vocab not available: {pinyin_vocab_path}")
         parser = server_mod.build_arg_parser()
         args = parser.parse_args(
             ["--profile", "pc_16g", "--frontend-v2", "--glossary-path", "glossary_b_homophone.yaml"]
@@ -253,7 +300,7 @@ class TestEngineAndPipelineStage1Integration(unittest.TestCase):
                 lazy_load=True,
                 frontend_v2=True,
                 glossary_path="glossary_b_homophone.yaml",
-                pinyin_vocab_path=DEFAULT_PINYIN_VOCAB_PATH,
+                pinyin_vocab_path=str(pinyin_vocab_path),
             )
             pipe = AsyncDubbingPipeline(
                 engine=engine,

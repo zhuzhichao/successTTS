@@ -27,11 +27,21 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_PINYIN_VOCAB_PATH = (
-    "/var/mnt/games2/play/_shared/dubbing/indextts/index-tts/checkpoints/pinyin.vocab"
+def _default_model_dir() -> str:
+    return (
+        os.environ.get("SUCCESSTTS_MODEL_DIR")
+        or os.environ.get("INDEXTTS_MODEL_DIR")
+        or "checkpoints"
+    )
+
+
+DEFAULT_PINYIN_VOCAB_PATH = os.environ.get(
+    "SUCCESSTTS_PINYIN_VOCAB_PATH",
+    os.path.join(_default_model_dir(), "pinyin.vocab"),
 )
-DEFAULT_BPE_MODEL_PATH = (
-    "/var/mnt/games2/play_pc/_shared/indextts/checkpoints/bpe.model"
+DEFAULT_BPE_MODEL_PATH = os.environ.get(
+    "SUCCESSTTS_BPE_MODEL_PATH",
+    os.path.join(_default_model_dir(), "bpe.model"),
 )
 
 PRON_ANNOTATION_PATTERN = re.compile(r"<([^|>\n]+)\|([^>\n]+)>")
@@ -520,16 +530,17 @@ class V2FrontendAdapter:
             return "zh" if self.normalizer.use_chinese(stripped) else "en"
         return "zh" if re.search(r"[\u4e00-\u9fff]", stripped) else "en"
 
-    def normalize(self, text: str) -> str:
-        """执行完整的 2.0 增强归一化流水线：
+    def normalize_with_warnings(self, text: str) -> Tuple[str, List[str]]:
+        """线程安全、无共享状态的 2.0 增强归一化流水线，返回 ``(normalized_text, warnings)``。
+
         1. ``apply_glossary_safe``（带词边界、大小写敏感、白名单、保护标注）
         2. ``disambiguate_code_vs_pinyin``（解决 ``A1``/``E4`` 与 ``PINYIN_TONE_PATTERN`` 冲突）
         3. 现役 ``TextNormalizer.normalize()``（保留数字/日期/人名/技术术语归一化，同时保护标注）
         4. ``compile_pron_annotations``（将 ``<word|reading>`` 编译为 2.0 裸大写拼音或安全文本）
         """
-        self.last_warnings = []
+        warnings_list: List[str] = []
         if not text:
-            return ""
+            return "", warnings_list
 
         lang = self.detect_lang(text)
         step1 = apply_glossary_safe(
@@ -541,8 +552,14 @@ class V2FrontendAdapter:
         )
         step2 = disambiguate_code_vs_pinyin(step1, lang=lang)
         step3 = self.normalizer.normalize(step2) if self.normalizer is not None else step2
-        step4 = compile_pron_annotations(step3, self.pinyin_vocab, warnings_out=self.last_warnings)
-        return step4
+        step4 = compile_pron_annotations(step3, self.pinyin_vocab, warnings_out=warnings_list)
+        return step4, warnings_list
+
+    def normalize(self, text: str) -> str:
+        """执行完整的 2.0 增强归一化流水线（单线程兼容接口；多线程请使用 ``normalize_with_warnings``）。"""
+        normalized, warnings_list = self.normalize_with_warnings(text)
+        self.last_warnings = warnings_list
+        return normalized
 
     def tokenize_normalized(self, normalized: str) -> List[str]:
         """对已完成 ``normalize()`` 的文本执行 ``tokenize_by_CJK_char`` + ``bpe.model`` 切词，避免重复归一化。"""

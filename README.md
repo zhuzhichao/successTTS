@@ -1,6 +1,6 @@
 # successTTS
 
-> **开源协议与合规声明（《bilibili 模型使用许可协议》第 4.1(a) 条及第 3.4 条）**
+> **bilibili 模型使用许可协议（衍生品合规说明，第 4.1(a) 条及第 3.4 条）**
 >
 > **该衍生品对原模型所作的任何改动与原模型原始权利人无关，原始权利人对该衍生品不背书、不担保、不承担责任。**
 >
@@ -27,25 +27,27 @@
 
 通过 `--profile` 或 `successtts.get_profile()` 一键切换三套实测调优的硬件预设：
 
-| 档位名称 | 目标硬件 | 后端 | `use_fp16` | `s2mel_fp16` | `use_qwen_emo` | `num_beams` | `cache_size` | `recommended_workers` | `prefetch_size` | `max_batch_size` | `max_chars` |
+| 档位名称 | 目标硬件 | 后端 | `use_fp16` | `s2mel_fp16` | `use_qwen_emo` | `num_beams` | `cache_size` | `recommended_workers` | `prefetch_size` | `micro_batch_size` | `max_chars` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`pc_16g`** | RX 6800 XT 16GB (ROCm) | `pytorch` | `False` (FP32) | `False` | `False` | `1` | `64` | `1` | `4` | `1` | 无限制 (`None`) |
+| **`pc_16g`** | RX 6800 XT 16GB (ROCm) | `pytorch` | `False` (FP32) | `False` | `False` | `1` | `64` | `1` | `8` | `2` (可 `--micro-batch-size 4`) | 无限制 (`None`) |
 | **`handheld_8g`** | RX 7600M XT 8GB (掌机显卡坞) | `pytorch` | `True` (~6.1GB 常驻) | `True` | `False` | `1` | `16` | `1` | `2` | `1` | **`25`** |
-| **`colab_l4_trt`** | Colab L4 24GB (CUDA) | `trt` | `True` | `True` | `False` | `3` | `64` | `2` | `6` | `4` | 无限制 (`None`) |
+| **`colab_l4_pytorch`** | Colab L4 24GB (CUDA) | `pytorch` | `True` | `True` | `False` | `1` | `64` | `1` | `8` | `4` | 无限制 (`None`) |
 
 > **选型说明**
-> - `pc_16g`：RDNA2 在 `B=1` 场景下开启 FP16 反而触发算子减速，故默认保持全 FP32 并配合 `num_beams=1` 与 64 槽 LRU 缓存。Phase 2 实机压测证实单进程并发效率最优（`recommended_workers=1`）；双进程会因两份 FP32 权重叠加与显存带宽争抢导致吞吐显著倒退，进一步提速应走单进程内 `micro_batch_size=2~4` 共享权重而非多进程。
-> - `handheld_8g`：针对 8GB 显存显卡坞全链路启用 FP16（峰值约 6.1GB 常驻，无需 `lowvram_offload` 频繁换入换出），同时强制单句 `max_chars=25` 阈值校验以防止长句 KV-Cache / CFM 显存溢出。
-> - `colab_l4_trt`：面向云端 L4 24GB TensorRT 加速，开启 `num_beams=3` 与 `max_batch_size=4` 兼顾高吞吐与高质量。
+> - `pc_16g`：RDNA2 在 `B=1` 场景下开启 FP16 反而触发算子减速，故默认保持全 FP32 并配合 `num_beams=1` 与 64 槽 LRU 缓存。默认保守开启 `micro_batch_size=2`（实测 `930.9 句/h @ 8.13GB`），待 240 句长稳与贪心等价实测全部验收通过后再默认切 `4`；当前可通过 `--micro-batch-size 4` 显式开启（实测 `1,119.0 句/h @ 9.34GB`）。
+> - `handheld_8g`：针对 8GB 显存显卡坞全链路启用 FP16（峰值约 6.1GB 常驻），同时强制单句 `max_chars=25` 阈值校验以防止长句 KV-Cache / CFM 显存溢出。
+> - `colab_l4_pytorch`：面向云端 L4 24GB CUDA，当前 `SuccessTTSEngine` 统一走 PyTorch FP16 + `num_beams=1` + `micro_batch_size=4`；如需 TensorRT 导出与独立推理，请通过 `backends/trt/` 独立脚本运行。
 
-### Phase 2 实机基准数据（RX 6800 XT 16GB / ROCm）
+### Phase 2 实机基准数据（RX 6800 XT 16GB / ROCm，48 句黄金评测集）
 
 | 配置方案 | 并发模式 | 精度与解码配置 | 实测吞吐 | 峰值显存 | 结论 |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| **`pc_16g` 单进程（推荐）** | `1 worker` | `FP32 + num_beams=1 + 64槽缓存 + 关Qwen` | **`709 句/h`** | **`7.70 GB`** | 最优单卡吞吐，显存余量充足 |
-| 双进程并发对比 | `2 workers` | 两份独立 `FP32` 权重并发 | `541 句/h` | `15.18 GB` | 权重叠加接近满载 + 显存带宽争抢，吞吐反降 23.7% |
+| **`pc_16g` 单进程 B=1** | `1 worker` | `FP32 + num_beams=1 + 64槽缓存 + 关Qwen` | `715.3 句/h` | `7.54 GB` | 稳定基线 |
+| **`pc_16g` 单进程 B=2（默认）** | `1 worker` | `FP32 + Micro-Batching B=2` | **`930.9 句/h`** | **`8.13 GB`** | 默认保守稳态档位（RTF `0.903`） |
+| **`pc_16g` 单进程 B=4（显式开启）** | `1 worker` | `FP32 + Micro-Batching B=4` (`--micro-batch-size 4`) | **`1,119.0 句/h`** | **`9.34 GB`** | 高吞吐档位（RTF `0.780`，仍低于现役单句 `9.74 GB`） |
+| 双进程并发对比 | `2 workers` | 两份独立 `FP32` 权重并发 | `541 句/h` | `15.18 GB` | 权重叠加接近满载 + 显存带宽争抢，吞吐反降（已淘汰） |
 
-> **结论**：`pc_16g` 档位固定 `recommended_workers=1`。后续进一步提速路线为单进程内 `micro_batch_size=2~4` 共享同一份模型权重，不采用多进程并发。
+> **结论**：`pc_16g` 档位固定 `recommended_workers=1`，走单进程内 `micro_batch_size` 共享同一份模型权重，不采用多进程并发。
 
 ---
 
@@ -123,11 +125,12 @@ successtts-server \
 
 ### 3. API 接口一览
 
-- `GET /health`：返回服务健康状态、当前硬件档位、`save_policy_id`（`pre_pcm_peak_limit_v2`）与 `infer_v2_sha256`。
+- `GET /health`：返回服务健康状态（GPU 消费线程异常宕机时返回 HTTP `503` 与 `status: "unhealthy"`）、当前硬件档位、`save_policy_id`（`pre_pcm_peak_limit_v2`）与 `infer_v2_sha256`。
 - `POST /v1/upload_audio`：上传并缓存参考音频（兼容现役客户端）。
 - `POST /v2/synthesize`：单条直出 `audio/wav` 二进制流。
-- `POST /v3/synthesize`：兼容现役多候选协议，返回 `candidates`（含 `wav_b64`、`duration`、`seed`、`save_policy` / `save_evidence`）。
-- `POST /v4/batch`：提交批量台词任务至 `AsyncDubbingPipeline`，按提交顺序返回全部合成结果与耗时统计。
+- `POST /v3/synthesize`：兼容现役多候选协议（`emo_alpha` 未传时继承当前档位默认值），返回 `candidates`（含 `wav_b64`、`duration`、`seed`、`save_policy` / `save_evidence`）。
+- `POST /v4/batch`：提交批量台词任务至 `AsyncDubbingPipeline`，逐条容错返回 `results: [{ok: true, ...} | {ok: false, error: "..."}]`（单条失败不丢弃整批已合成结果）。
+- 安全默认：服务默认绑定 `--host 127.0.0.1`，并支持 `--allowed-root` 路径白名单限制直接读取 `audio_path` 与写入 `output_path`。
 
 ### 4. Python SDK 示例
 

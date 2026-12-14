@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import os
 import sys
 import time
@@ -36,6 +37,8 @@ SAVE_POLICY_ID = "pre_pcm_peak_limit_v2"
 SAVE_POLICY_TARGET_PEAK = 0.8899
 SAVE_POLICY_MAX_FLOAT_PEAK = 0.89
 DEFAULT_SAMPLING_RATE = 22050
+
+logger = logging.getLogger(__name__)
 
 
 def _detach_value(value: Any) -> Any:
@@ -247,13 +250,56 @@ def patch_cfm_solve_euler(cfm_module: Any) -> bool:
     return True
 
 
-def _canonical_audio_key(path: str) -> str:
-    """Stable cache key for a reference audio path."""
+def _file_cache_key(path: str) -> str:
+    """Stable cache key for a reference audio file incorporating ``(abs_path, st_mtime_ns, st_size)``.
+
+    Falls back to the resolved/original path when the file does not exist on disk
+    (e.g., in offline mock tests).
+    """
     try:
         resolved = os.path.realpath(path)
     except OSError:
         resolved = path
-    return resolved
+    try:
+        st = os.stat(resolved)
+        return f"{resolved}|mtime={st.st_mtime_ns}|size={st.st_size}"
+    except OSError:
+        return resolved
+
+
+_canonical_audio_key = _file_cache_key
+
+
+def _generate_cfm_noise(
+    in_channels: int,
+    x_lens: Any,
+    total_t: int,
+    device: Any,
+    seeds: Optional[Sequence[Optional[int]]] = None,
+) -> Any:
+    """Generate initial CFM noise ``(B, C, total_t)`` with optional per-sample ``torch.Generator``.
+
+    Each sample ``i`` draws ``(1, C, x_lens[i])`` independently so that valid frames
+    ``[:, :, :x_lens[i]]`` are bit-for-bit identical between ``B == 1`` and ``B > 1``
+    when the same per-sample seed is supplied.
+    """
+    import torch
+
+    bsz = int(x_lens.shape[0])
+    z = torch.zeros((bsz, int(in_channels), int(total_t)), device=device)
+    for i in range(bsz):
+        xl = int(x_lens[i].item())
+        if xl <= 0:
+            continue
+        seed_i = seeds[i] if (seeds is not None and i < len(seeds)) else None
+        if seed_i is not None:
+            gen = torch.Generator(device="cpu")
+            gen.manual_seed(int(seed_i))
+            z_i = torch.randn((1, int(in_channels), xl), generator=gen, dtype=torch.float32).to(device)
+        else:
+            z_i = torch.randn((1, int(in_channels), xl), device=device)
+        z[i : i + 1, :, :xl] = z_i
+    return z
 
 
 @dataclass
@@ -269,6 +315,8 @@ class SynthesisParams:
     num_beams: Optional[int] = None
     diffusion_steps: Optional[int] = None
     seed: int = 0
+    do_sample: bool = True
+    strict_deterministic: bool = False
     top_p: float = 0.8
     top_k: int = 30
     temperature: float = 0.8
@@ -409,18 +457,23 @@ class SuccessTTSEngine:
             sp_model = getattr(tok, "sp_model", None) if tok is not None else None
             self.frontend_adapter.attach_model_components(normalizer=normalizer, sp_model=sp_model)
 
-    def preprocess_text(self, text: str) -> str:
-        """Apply optional v2 pronunciation/glossary frontend and validate against profile limits."""
+    def preprocess_text_with_warnings(self, text: str) -> Tuple[str, List[str]]:
+        """Thread-safe text preprocessing returning ``(processed_text, frontend_warnings)``."""
         if self.frontend_adapter is not None:
             self.profile.validate_text(text)
             processed = self.text_preprocessor(text) if self.text_preprocessor is not None else text
-            processed = self.frontend_adapter.normalize(processed)
+            processed, warnings_list = self.frontend_adapter.normalize_with_warnings(processed)
             if not processed or not processed.strip():
                 raise ValueError("Preprocessed text must not be empty.")
-            return processed
+            return processed, warnings_list
 
         processed = self.text_preprocessor(text) if self.text_preprocessor is not None else text
         self.profile.validate_text(processed)
+        return processed, []
+
+    def preprocess_text(self, text: str) -> str:
+        """Apply optional v2 pronunciation/glossary frontend and validate against profile limits."""
+        processed, _ = self.preprocess_text_with_warnings(text)
         return processed
 
     def prepare_cpu_inputs(
@@ -430,9 +483,9 @@ class SuccessTTSEngine:
         emo_audio_prompt: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Stage-1 CPU prefetch helper: run frontend v2 normalization/glossary and preload reference audio."""
-        processed_text = self.preprocess_text(text)
-        spk_key = _canonical_audio_key(spk_audio_prompt)
-        emo_key = _canonical_audio_key(emo_audio_prompt) if emo_audio_prompt else spk_key
+        processed_text, frontend_warnings = self.preprocess_text_with_warnings(text)
+        spk_key = _file_cache_key(spk_audio_prompt)
+        emo_key = _file_cache_key(emo_audio_prompt) if emo_audio_prompt else spk_key
         same_emo_spk = emo_key == spk_key
 
         text_tokens: Optional[List[str]] = None
@@ -443,9 +496,7 @@ class SuccessTTSEngine:
             "text": processed_text,
             "raw_text": text,
             "frontend_v2_normalized": self.frontend_adapter is not None,
-            "frontend_warnings": (
-                list(self.frontend_adapter.last_warnings) if self.frontend_adapter is not None else []
-            ),
+            "frontend_warnings": list(frontend_warnings),
             "text_tokens": text_tokens,
             "spk_key": spk_key,
             "emo_key": emo_key,
@@ -480,7 +531,7 @@ class SuccessTTSEngine:
         import torch  # type: ignore
         import torchaudio  # type: ignore
 
-        spk_key = _canonical_audio_key(spk_audio_prompt)
+        spk_key = _file_cache_key(spk_audio_prompt)
         cached = self.spk_cache.get(spk_key)
         if cached is not None:
             return cached
@@ -529,11 +580,11 @@ class SuccessTTSEngine:
         Fixes the upstream bug where ``emo_audio_prompt == spk_audio_prompt`` triggered a
         redundant ``get_emb`` forward pass.
         """
-        spk_key = _canonical_audio_key(spk_audio_prompt)
+        spk_key = _file_cache_key(spk_audio_prompt)
         if not emo_audio_prompt:
             return spk_cond_emb, True
 
-        emo_key = _canonical_audio_key(emo_audio_prompt)
+        emo_key = _file_cache_key(emo_audio_prompt)
         if emo_key == spk_key:
             return spk_cond_emb, True
 
@@ -559,6 +610,7 @@ class SuccessTTSEngine:
         self,
         params: SynthesisParams,
         preloaded: Optional[Dict[str, Any]] = None,
+        evidence_out: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[np.ndarray], Dict[str, float]]:
         """Run GPU synthesis and return per-segment float32 waveforms plus timing breakdown."""
         if self.model is None:
@@ -567,7 +619,11 @@ class SuccessTTSEngine:
         import torch  # type: ignore
 
         t0 = time.perf_counter()
-        text = preloaded["text"] if (preloaded and "text" in preloaded) else self.preprocess_text(params.text)
+        if preloaded and "text" in preloaded:
+            text = preloaded["text"]
+            frontend_warnings = list(preloaded.get("frontend_warnings") or [])
+        else:
+            text, frontend_warnings = self.preprocess_text_with_warnings(params.text)
 
         emo_alpha = self.profile.emo_alpha if params.emo_alpha is None else float(params.emo_alpha)
         cfg_rate = self.profile.cfg_rate if params.cfg_rate is None else float(params.cfg_rate)
@@ -620,6 +676,8 @@ class SuccessTTSEngine:
         s2mel_dtype = torch.float16 if self.profile.s2mel_fp16 else None
         gpt_dtype = self.model.dtype
         raw_segments: List[np.ndarray] = []
+        seg_code_lens: List[int] = []
+        seg_hit_max: List[bool] = []
 
         gpt_gen_time = 0.0
         gpt_fwd_time = 0.0
@@ -627,7 +685,7 @@ class SuccessTTSEngine:
         bigvgan_time = 0.0
 
         with torch.no_grad():
-            for sent in segments:
+            for seg_idx, sent in enumerate(segments):
                 token_ids = self.model.tokenizer.convert_tokens_to_ids(sent)
                 text_tokens = torch.tensor(token_ids, dtype=torch.int32, device=self.model.device).unsqueeze(0)
                 dev_type = text_tokens.device.type
@@ -648,7 +706,7 @@ class SuccessTTSEngine:
                         cond_lengths=torch.tensor([spk_cond_emb.shape[-1]], device=text_tokens.device),
                         emo_cond_lengths=torch.tensor([emo_cond_emb.shape[-1]], device=text_tokens.device),
                         emo_vec=emovec,
-                        do_sample=True,
+                        do_sample=bool(params.do_sample),
                         top_p=params.top_p,
                         top_k=params.top_k,
                         temperature=params.temperature,
@@ -660,15 +718,20 @@ class SuccessTTSEngine:
                     )
                 gpt_gen_time += time.perf_counter() - m0
 
-                code_lens_list = []
-                max_code_len = 0
-                for code in codes:
-                    stop_positions = (code == self.model.stop_mel_token).nonzero(as_tuple=False)
-                    code_len = stop_positions[0, 0].item() if stop_positions.numel() > 0 else len(code)
-                    code_lens_list.append(code_len)
-                    max_code_len = max(max_code_len, code_len)
-                codes = codes[:, :max_code_len]
-                code_lens = torch.LongTensor(code_lens_list).to(self.model.device)
+                codes, code_lens, hit_max_flags = extract_code_lengths(
+                    codes, self.model.stop_mel_token, return_hit_max=True
+                )
+                code_len_i = int(code_lens[0].item())
+                hit_max_i = bool(hit_max_flags[0])
+                seg_code_lens.append(code_len_i)
+                seg_hit_max.append(hit_max_i)
+                if hit_max_i:
+                    logger.warning(
+                        "Segment %d hit max_mel_tokens=%d (code_len=%d, stop_mel_token not emitted).",
+                        seg_idx,
+                        int(params.max_mel_tokens),
+                        code_len_i,
+                    )
 
                 m1 = time.perf_counter()
                 use_speed = torch.zeros(spk_cond_emb.size(0), device=spk_cond_emb.device, dtype=torch.long)
@@ -694,20 +757,48 @@ class SuccessTTSEngine:
                     safe_codes = codes.clamp(min=0, max=max_valid_code)
                     s_infer = self.model.semantic_codec.quantizer.vq2emb(safe_codes.unsqueeze(1))
                     s_infer = s_infer.transpose(1, 2) + latent
-                    target_lengths = (code_lens * 1.72).long()
+                    target_lengths = (code_lens.float() * 1.72).long()
                     cond = self.model.s2mel.models["length_regulator"](
                         s_infer, ylens=target_lengths, n_quantizers=3, f0=None
                     )[0]
                     cat_condition = torch.cat([prompt_condition, cond], dim=1)
-                    vc_target = self.model.s2mel.models["cfm"].inference(
-                        cat_condition,
-                        torch.LongTensor([cat_condition.size(1)]).to(cond.device),
-                        ref_mel,
-                        style,
-                        None,
-                        diffusion_steps,
-                        inference_cfg_rate=cfg_rate,
-                    )
+                    cfm = self.model.s2mel.models["cfm"]
+                    if hasattr(cfm, "estimator") and cfm.estimator is not None:
+                        in_channels = int(getattr(cfm, "in_channels", ref_mel.size(1)))
+                        total_t = int(cat_condition.size(1))
+                        x_lens_single = torch.LongTensor([total_t]).to(cond.device)
+                        prompt_lens_single = torch.LongTensor([ref_mel.size(-1)]).to(cond.device)
+                        seg_seed = None if params.seed is None else int(params.seed) + int(seg_idx)
+                        z = _generate_cfm_noise(
+                            in_channels=in_channels,
+                            x_lens=x_lens_single,
+                            total_t=total_t,
+                            device=cat_condition.device,
+                            seeds=[seg_seed],
+                        )
+                        t_span = torch.linspace(0, 1, diffusion_steps + 1, device=cat_condition.device)
+                        vc_target = cfm_solve_euler_batched(
+                            estimator_fn=cfm.estimator,
+                            x=z,
+                            x_lens=x_lens_single,
+                            prompt=ref_mel,
+                            mu=cat_condition,
+                            style=style,
+                            t_span=t_span,
+                            inference_cfg_rate=cfg_rate,
+                            zero_prompt_speech_token=bool(getattr(cfm, "zero_prompt_speech_token", False)),
+                            prompt_lens=prompt_lens_single,
+                        )
+                    else:
+                        vc_target = cfm.inference(
+                            cat_condition,
+                            torch.LongTensor([cat_condition.size(1)]).to(cond.device),
+                            ref_mel,
+                            style,
+                            None,
+                            diffusion_steps,
+                            inference_cfg_rate=cfg_rate,
+                        )
                     vc_target = vc_target[:, :, ref_mel.size(-1) :]
                 s2mel_time += time.perf_counter() - m2
 
@@ -715,6 +806,20 @@ class SuccessTTSEngine:
                 wav = self.model.bigvgan(vc_target.float()).squeeze()
                 bigvgan_time += time.perf_counter() - m3
                 raw_segments.append(_to_1d_float32_numpy(wav))
+
+        if evidence_out is not None:
+            evidence_out.update(
+                {
+                    "batch_size": 1,
+                    "batch_index": 0,
+                    "batch_seed": params.seed,
+                    "strict_deterministic": bool(params.strict_deterministic),
+                    "code_len": int(sum(seg_code_lens)),
+                    "segment_code_lens": list(seg_code_lens),
+                    "hit_max_mel_tokens": bool(any(seg_hit_max)),
+                    "frontend_warnings": list(frontend_warnings),
+                }
+            )
 
         timings = {
             "gpt_gen_s": gpt_gen_time,
@@ -731,7 +836,10 @@ class SuccessTTSEngine:
         preloaded: Optional[Dict[str, Any]] = None,
     ) -> SynthesisResult:
         """End-to-end synthesis returning in-memory WAV bytes and ``pre_pcm_peak_limit_v2`` evidence."""
-        raw_segments, timings = self.synthesize_raw_segments(params, preloaded=preloaded)
+        extra_evidence: Dict[str, Any] = {}
+        raw_segments, timings = self.synthesize_raw_segments(
+            params, preloaded=preloaded, evidence_out=extra_evidence
+        )
         t_enc = time.perf_counter()
         pcm16, save_evidence = apply_pre_pcm_peak_limit_v2(
             raw_segments,
@@ -739,6 +847,7 @@ class SuccessTTSEngine:
             interval_silence_ms=params.interval_silence_ms,
         )
         save_evidence["infer_v2_sha256"] = self.infer_v2_sha256
+        save_evidence.update(extra_evidence)
         wav_bytes = encode_pcm16_wav_bytes(pcm16, sampling_rate=DEFAULT_SAMPLING_RATE)
         timings["encode_s"] = time.perf_counter() - t_enc
 
@@ -870,7 +979,9 @@ class SuccessTTSEngine:
         latents: List[Any] = []
         for i in range(bsz):
             t_len_i = int(text_lengths[i].item())
-            c_len_i = max(1, int(code_lens[i].item()))
+            c_len_i = int(code_lens[i].item())
+            if c_len_i <= 0:
+                raise RuntimeError("Empty mel codes generated (code_len=0)")
             lat_i = gpt(
                 speech_conditioning_latent[i : i + 1],
                 text_tokens[i : i + 1, :t_len_i],
@@ -892,24 +1003,75 @@ class SuccessTTSEngine:
     def synthesize_raw_segments_batch(
         self,
         prepared_batch: Sequence[Union[SynthesisParams, Tuple[SynthesisParams, Optional[Dict[str, Any]]]]],
+        max_batch_size: Optional[int] = None,
+        evidences_out: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Tuple[List[np.ndarray], Dict[str, float]]]:
         """Run micro-batched GPU synthesis for ``B >= 1`` utterances.
 
-        - ``B == 1`` delegates directly to ``synthesize_raw_segments`` (zero overhead).
-        - ``B > 1`` batches:
+        - ``B == 1`` or ``strict_deterministic=True`` delegates directly to
+          ``synthesize_raw_segments`` (strict ``B=1`` isolation).
+        - ``B > 1`` slices every compatible segment group to ``<= max_seg_batch``
+          (default ``self.profile.micro_batch_size``) so multi-segment long lines
+          never blow up VRAM beyond the configured micro-batch cap, then batches:
             1. GPT conditioning + ``merge_emovec`` (with true ``cond_lengths`` along ``dim=1``)
-            2. GPT autoregressive ``inference_speech`` (66.5% of runtime; left-padded via ``prepare_gpt_inputs``)
+            2. GPT autoregressive ``inference_speech`` (left-padded via ``prepare_gpt_inputs``)
             3. GPT secondary latent forward (exact ``attention_mask`` over right-padded text)
-            4. S2Mel CFM Euler ODE solver (27.5% of runtime; ``stacked_x_lens`` + per-sample ``prompt_lens``)
-          While keeping ``length_regulator`` (<0.5ms, avoids GroupNorm padding bias) and
-          ``BigVGAN`` (~5% of runtime, avoids conv receptive-field boundary crosstalk)
-          strictly per-sample for zero audio quality loss.
+            4. S2Mel CFM Euler ODE solver (per-sample ``torch.Generator`` noise + ``prompt_lens``)
+          While keeping ``length_regulator`` and ``BigVGAN`` strictly per-sample.
         """
         if not prepared_batch:
+            if evidences_out is not None:
+                evidences_out.clear()
             return []
         if len(prepared_batch) == 1:
             params0, preloaded0 = self._unpack_batch_item(prepared_batch[0])
-            return [self.synthesize_raw_segments(params0, preloaded=preloaded0)]
+            ev0: Dict[str, Any] = {}
+            res0 = self.synthesize_raw_segments(params0, preloaded=preloaded0, evidence_out=ev0)
+            if evidences_out is not None:
+                evidences_out.clear()
+                evidences_out.append(ev0)
+            return [res0]
+
+        # Enforce strict_deterministic=True items to run strictly as B=1
+        unpacked = [self._unpack_batch_item(item) for item in prepared_batch]
+        if any(bool(p.strict_deterministic) for p, _ in unpacked):
+            num_all = len(unpacked)
+            merged_results: List[Optional[Tuple[List[np.ndarray], Dict[str, float]]]] = [None] * num_all
+            merged_evidences: List[Dict[str, Any]] = [{} for _ in range(num_all)]
+            normal_indices: List[int] = []
+
+            for idx, (params, preloaded) in enumerate(unpacked):
+                if params.strict_deterministic:
+                    ev_i: Dict[str, Any] = {}
+                    merged_results[idx] = self.synthesize_raw_segments(
+                        params, preloaded=preloaded, evidence_out=ev_i
+                    )
+                    merged_evidences[idx] = ev_i
+                else:
+                    normal_indices.append(idx)
+
+            if len(normal_indices) == 1:
+                idx = normal_indices[0]
+                params, preloaded = unpacked[idx]
+                ev_i = {}
+                merged_results[idx] = self.synthesize_raw_segments(
+                    params, preloaded=preloaded, evidence_out=ev_i
+                )
+                merged_evidences[idx] = ev_i
+            elif len(normal_indices) > 1:
+                normal_batch = [prepared_batch[i] for i in normal_indices]
+                normal_evs: List[Dict[str, Any]] = []
+                normal_res = self.synthesize_raw_segments_batch(
+                    normal_batch, max_batch_size=max_batch_size, evidences_out=normal_evs
+                )
+                for idx, res_i, ev_i in zip(normal_indices, normal_res, normal_evs):
+                    merged_results[idx] = res_i
+                    merged_evidences[idx] = ev_i
+
+            if evidences_out is not None:
+                evidences_out.clear()
+                evidences_out.extend(merged_evidences)
+            return [r for r in merged_results if r is not None]
 
         if self.model is None:
             self.load()
@@ -918,6 +1080,9 @@ class SuccessTTSEngine:
 
         t0 = time.perf_counter()
         num_utts = len(prepared_batch)
+        max_seg_batch = max(
+            1, int(max_batch_size if max_batch_size is not None else self.profile.micro_batch_size)
+        )
         s2mel_dtype = torch.float16 if self.profile.s2mel_fp16 else None
         gpt_dtype = self.model.dtype
         stop_text_token = int(getattr(self.model.gpt, "stop_text_token", 1))
@@ -925,15 +1090,22 @@ class SuccessTTSEngine:
         # 1. Per-utterance conditioning lookup (LRU cache) and text segmentation
         utt_segment_counts: List[int] = [0] * num_utts
         utt_outputs: List[List[Optional[np.ndarray]]] = []
+        utt_seg_code_lens: List[List[int]] = []
+        utt_seg_hit_max: List[List[bool]] = []
+        utt_frontend_warnings: List[List[str]] = []
+        utt_batch_meta: List[Dict[str, Any]] = [
+            {"batch_size": 1, "batch_index": 0, "batch_seed": None} for _ in range(num_utts)
+        ]
         seg_items: List[Dict[str, Any]] = []
 
-        first_seed: Optional[int] = None
-        for utt_idx, raw_item in enumerate(prepared_batch):
-            params, preloaded = self._unpack_batch_item(raw_item)
-            if first_seed is None and params.seed is not None:
-                first_seed = int(params.seed)
+        for utt_idx, (params, preloaded) in enumerate(unpacked):
+            if preloaded and "text" in preloaded:
+                text = preloaded["text"]
+                frontend_warnings = list(preloaded.get("frontend_warnings") or [])
+            else:
+                text, frontend_warnings = self.preprocess_text_with_warnings(params.text)
+            utt_frontend_warnings.append(frontend_warnings)
 
-            text = preloaded["text"] if (preloaded and "text" in preloaded) else self.preprocess_text(params.text)
             emo_alpha = self.profile.emo_alpha if params.emo_alpha is None else float(params.emo_alpha)
             cfg_rate = self.profile.cfg_rate if params.cfg_rate is None else float(params.cfg_rate)
             repetition_penalty = (
@@ -979,9 +1151,12 @@ class SuccessTTSEngine:
 
             utt_segment_counts[utt_idx] = len(segments)
             utt_outputs.append([None] * len(segments))
+            utt_seg_code_lens.append([0] * len(segments))
+            utt_seg_hit_max.append([False] * len(segments))
 
             compat_key = (
                 num_beams,
+                bool(params.do_sample),
                 float(params.top_p),
                 int(params.top_k),
                 float(params.temperature),
@@ -997,6 +1172,7 @@ class SuccessTTSEngine:
                     {
                         "utt_idx": utt_idx,
                         "seg_idx": seg_idx,
+                        "seed": params.seed,
                         "token_ids": token_ids,
                         "spk_cond_emb": spk_cond_emb,
                         "emo_cond_emb": emo_cond_emb,
@@ -1008,6 +1184,7 @@ class SuccessTTSEngine:
                         "repetition_penalty": repetition_penalty,
                         "num_beams": num_beams,
                         "diffusion_steps": diffusion_steps,
+                        "do_sample": bool(params.do_sample),
                         "top_p": float(params.top_p),
                         "top_k": int(params.top_k),
                         "temperature": float(params.temperature),
@@ -1017,12 +1194,8 @@ class SuccessTTSEngine:
                     }
                 )
 
-        if first_seed is not None:
-            torch.manual_seed(first_seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(first_seed)
-
-        # Group flattened segments by identical decoding hyperparameters
+        # Group flattened segments by identical decoding hyperparameters, then chunk each group
+        # strictly to <= max_seg_batch to prevent multi-segment long utterances from OOMing VRAM.
         compat_groups: List[List[Dict[str, Any]]] = []
         group_map: Dict[Any, int] = {}
         for seg_item in seg_items:
@@ -1032,16 +1205,31 @@ class SuccessTTSEngine:
                 compat_groups.append([])
             compat_groups[group_map[key]].append(seg_item)
 
+        sub_batches: List[List[Dict[str, Any]]] = []
+        for group in compat_groups:
+            for start in range(0, len(group), max_seg_batch):
+                sub_batches.append(group[start : start + max_seg_batch])
+
         gpt_gen_time = 0.0
         gpt_fwd_time = 0.0
         s2mel_time = 0.0
         bigvgan_time = 0.0
 
         with torch.no_grad():
-            for group in compat_groups:
+            for group in sub_batches:
                 bsz = len(group)
                 device = self.model.device
                 dev_type = torch.device(device).type
+
+                batch_seed: Optional[int] = None
+                for item in group:
+                    if item["seed"] is not None:
+                        batch_seed = int(item["seed"])
+                        break
+                if batch_seed is not None:
+                    torch.manual_seed(batch_seed)
+                    if torch.cuda.is_available():
+                        torch.cuda.manual_seed_all(batch_seed)
 
                 token_tensors = [
                     torch.tensor(item["token_ids"], dtype=torch.int32, device=device) for item in group
@@ -1062,6 +1250,7 @@ class SuccessTTSEngine:
                 repetition_penalty = group[0]["repetition_penalty"]
                 num_beams = group[0]["num_beams"]
                 diffusion_steps = group[0]["diffusion_steps"]
+                do_sample = bool(group[0]["do_sample"])
 
                 # Stage A: Batched GPT merge_emovec + autoregressive inference_speech
                 m0 = time.perf_counter()
@@ -1080,7 +1269,7 @@ class SuccessTTSEngine:
                         cond_lengths=spk_cond_lengths,
                         emo_cond_lengths=emo_cond_lengths,
                         emo_vec=emovec,
-                        do_sample=True,
+                        do_sample=do_sample,
                         top_p=group[0]["top_p"],
                         top_k=group[0]["top_k"],
                         temperature=group[0]["temperature"],
@@ -1092,7 +1281,30 @@ class SuccessTTSEngine:
                     )
                 gpt_gen_time += time.perf_counter() - m0
 
-                codes, code_lens = extract_code_lengths(codes, self.model.stop_mel_token)
+                codes, code_lens, hit_max_flags = extract_code_lengths(
+                    codes, self.model.stop_mel_token, return_hit_max=True
+                )
+                for i, item in enumerate(group):
+                    u_idx = int(item["utt_idx"])
+                    s_idx = int(item["seg_idx"])
+                    c_len_i = int(code_lens[i].item())
+                    hit_max_i = bool(hit_max_flags[i])
+                    utt_seg_code_lens[u_idx][s_idx] = c_len_i
+                    utt_seg_hit_max[u_idx][s_idx] = hit_max_i
+                    if s_idx == 0:
+                        utt_batch_meta[u_idx] = {
+                            "batch_size": int(bsz),
+                            "batch_index": int(i),
+                            "batch_seed": batch_seed,
+                        }
+                    if hit_max_i:
+                        logger.warning(
+                            "Utterance %d segment %d hit max_mel_tokens=%d (code_len=%d, stop_mel_token not emitted).",
+                            u_idx,
+                            s_idx,
+                            int(item["max_mel_tokens"]),
+                            c_len_i,
+                        )
 
                 # Stage B: Batched GPT secondary latent forward (exact masked for variable text_lengths)
                 m1 = time.perf_counter()
@@ -1120,11 +1332,11 @@ class SuccessTTSEngine:
                     safe_codes = codes.clamp(min=0, max=max_valid_code)
                     s_infer = self.model.semantic_codec.quantizer.vq2emb(safe_codes.unsqueeze(1))
                     s_infer = s_infer.transpose(1, 2) + latent
-                    target_lengths = (code_lens.float() * 1.72).long().clamp(min=1)
+                    target_lengths = (code_lens.float() * 1.72).long()
 
                     gen_conditions: List[Any] = []
                     for i in range(bsz):
-                        c_len_i = max(1, int(code_lens[i].item()))
+                        c_len_i = int(code_lens[i].item())
                         cond_i = self.model.s2mel.models["length_regulator"](
                             s_infer[i : i + 1, :c_len_i, :],
                             ylens=target_lengths[i : i + 1],
@@ -1145,7 +1357,17 @@ class SuccessTTSEngine:
                     if hasattr(cfm, "estimator") and cfm.estimator is not None:
                         in_channels = int(getattr(cfm, "in_channels", ref_mel_padded.size(1)))
                         total_t = int(cat_condition.size(1))
-                        z = torch.randn([bsz, in_channels, total_t], device=cat_condition.device)
+                        per_item_seeds = [
+                            None if item["seed"] is None else int(item["seed"]) + int(item["seg_idx"])
+                            for item in group
+                        ]
+                        z = _generate_cfm_noise(
+                            in_channels=in_channels,
+                            x_lens=x_lens,
+                            total_t=total_t,
+                            device=cat_condition.device,
+                            seeds=per_item_seeds,
+                        )
                         t_span = torch.linspace(0, 1, diffusion_steps + 1, device=cat_condition.device)
                         vc_target = cfm_solve_euler_batched(
                             estimator_fn=cfm.estimator,
@@ -1197,15 +1419,32 @@ class SuccessTTSEngine:
             "micro_batch_size": float(num_utts),
         }
 
+        if evidences_out is not None:
+            evidences_out.clear()
         results: List[Tuple[List[np.ndarray], Dict[str, float]]] = []
         for utt_idx in range(num_utts):
             segs = [seg for seg in utt_outputs[utt_idx] if seg is not None]
             results.append((segs, dict(per_utt_timings)))
+            if evidences_out is not None:
+                meta = utt_batch_meta[utt_idx]
+                evidences_out.append(
+                    {
+                        "batch_size": int(meta["batch_size"]),
+                        "batch_index": int(meta["batch_index"]),
+                        "batch_seed": meta["batch_seed"],
+                        "strict_deterministic": False,
+                        "code_len": int(sum(utt_seg_code_lens[utt_idx])),
+                        "segment_code_lens": list(utt_seg_code_lens[utt_idx]),
+                        "hit_max_mel_tokens": bool(any(utt_seg_hit_max[utt_idx])),
+                        "frontend_warnings": list(utt_frontend_warnings[utt_idx]),
+                    }
+                )
         return results
 
     def synthesize_batch(
         self,
         prepared_batch: Sequence[Union[SynthesisParams, Tuple[SynthesisParams, Optional[Dict[str, Any]]]]],
+        max_batch_size: Optional[int] = None,
     ) -> List[SynthesisResult]:
         """End-to-end micro-batched synthesis returning ``List[SynthesisResult]`` in input order."""
         if not prepared_batch:
@@ -1214,10 +1453,13 @@ class SuccessTTSEngine:
             params0, preloaded0 = self._unpack_batch_item(prepared_batch[0])
             return [self.synthesize(params0, preloaded=preloaded0)]
 
-        raw_results = self.synthesize_raw_segments_batch(prepared_batch)
+        extra_evidences: List[Dict[str, Any]] = []
+        raw_results = self.synthesize_raw_segments_batch(
+            prepared_batch, max_batch_size=max_batch_size, evidences_out=extra_evidences
+        )
         final_results: List[SynthesisResult] = []
 
-        for raw_item, (raw_segments, timings) in zip(prepared_batch, raw_results):
+        for idx, (raw_item, (raw_segments, timings)) in enumerate(zip(prepared_batch, raw_results)):
             params, _ = self._unpack_batch_item(raw_item)
             t_enc = time.perf_counter()
             pcm16, save_evidence = apply_pre_pcm_peak_limit_v2(
@@ -1226,6 +1468,8 @@ class SuccessTTSEngine:
                 interval_silence_ms=params.interval_silence_ms,
             )
             save_evidence["infer_v2_sha256"] = self.infer_v2_sha256
+            if idx < len(extra_evidences):
+                save_evidence.update(extra_evidences[idx])
             wav_bytes = encode_pcm16_wav_bytes(pcm16, sampling_rate=DEFAULT_SAMPLING_RATE)
             timings["encode_s"] = time.perf_counter() - t_enc
 

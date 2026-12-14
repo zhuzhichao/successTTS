@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import sys
 import time
 import wave
@@ -33,9 +34,12 @@ from successtts import (
     get_profile,
 )
 
-DEFAULT_EVAL_SET = "/var/mnt/games2/play/_shared/dubbing/indextts_lab/eval/eval_set_48.jsonl"
-DEFAULT_INDEXTTS_REPO = "/var/mnt/games2/play/_shared/dubbing/indextts/index-tts"
-DEFAULT_MODEL_DIR = "/var/mnt/games2/play/_shared/dubbing/indextts/index-tts/checkpoints"
+DEFAULT_EVAL_SET = os.environ.get("SUCCESSTTS_EVAL_SET", "eval/eval_set_48.jsonl")
+DEFAULT_INDEXTTS_REPO = os.environ.get("SUCCESSTTS_INDEXTTS_REPO", "../indextts/index-tts")
+DEFAULT_MODEL_DIR = os.environ.get(
+    "SUCCESSTTS_MODEL_DIR",
+    os.environ.get("INDEXTTS_MODEL_DIR", os.path.join(DEFAULT_INDEXTTS_REPO, "checkpoints")),
+)
 
 
 def load_eval_samples(path: Path, limit: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -65,11 +69,12 @@ def decode_wav_float32(wav_bytes: bytes) -> Tuple[np.ndarray, int]:
 def compare_against_baseline(
     baseline: Dict[str, SynthesisResult],
     candidate: Dict[str, SynthesisResult],
-) -> Dict[str, float]:
+) -> Dict[str, Any]:
     dur_diffs: List[float] = []
     dur_rel_diffs: List[float] = []
     wav_rmses: List[float] = []
     wav_max_abs: List[float] = []
+    per_sample_diffs: List[Tuple[float, str, float, float]] = []
 
     for sid, base_res in baseline.items():
         cand_res = candidate.get(sid)
@@ -78,6 +83,7 @@ def compare_against_baseline(
         d_diff = abs(cand_res.duration - base_res.duration)
         dur_diffs.append(d_diff)
         dur_rel_diffs.append(d_diff / max(base_res.duration, 1e-6) * 100.0)
+        per_sample_diffs.append((d_diff, sid, float(base_res.duration), float(cand_res.duration)))
 
         w_base, _ = decode_wav_float32(base_res.wav_bytes)
         w_cand, _ = decode_wav_float32(cand_res.wav_bytes)
@@ -87,6 +93,17 @@ def compare_against_baseline(
             wav_rmses.append(float(np.sqrt(np.mean(diff * diff))))
             wav_max_abs.append(float(np.max(np.abs(diff))))
 
+    per_sample_diffs.sort(key=lambda x: x[0], reverse=True)
+    top5 = [
+        {
+            "sample_id": sid,
+            "base_duration_s": round(b_dur, 4),
+            "cand_duration_s": round(c_dur, 4),
+            "abs_diff_s": round(diff_s, 4),
+        }
+        for diff_s, sid, b_dur, c_dur in per_sample_diffs[:5]
+    ]
+
     return {
         "compared_samples": float(len(dur_diffs)),
         "duration_mae_s": float(np.mean(dur_diffs)) if dur_diffs else 0.0,
@@ -94,6 +111,7 @@ def compare_against_baseline(
         "duration_mean_rel_diff_pct": float(np.mean(dur_rel_diffs)) if dur_rel_diffs else 0.0,
         "wav_mean_rmse": float(np.mean(wav_rmses)) if wav_rmses else 0.0,
         "wav_max_abs_diff": float(np.max(wav_max_abs)) if wav_max_abs else 0.0,
+        "top5_duration_diff_samples": top5,
     }
 
 
@@ -122,7 +140,11 @@ class DryRunMockEngine:
             timings={"gpu_total_s": self.base_step_ms / 1000.0},
         )
 
-    def synthesize_batch(self, prepared_batch: Sequence[SynthesisParams]) -> List[SynthesisResult]:
+    def synthesize_batch(
+        self,
+        prepared_batch: Sequence[SynthesisParams],
+        max_batch_size: Optional[int] = None,
+    ) -> List[SynthesisResult]:
         if not prepared_batch:
             return []
         # Simulate shared-weight bandwidth amortization: sublinear batch latency
@@ -131,7 +153,11 @@ class DryRunMockEngine:
         return [self._synth_one(p) for p in prepared_batch]
 
 
-def build_params_list(samples: Sequence[Dict[str, Any]], seed: int) -> List[Tuple[str, SynthesisParams]]:
+def build_params_list(
+    samples: Sequence[Dict[str, Any]],
+    seed: int,
+    do_sample: bool = True,
+) -> List[Tuple[str, SynthesisParams]]:
     pairs: List[Tuple[str, SynthesisParams]] = []
     for row in samples:
         sid = str(row["sample_id"])
@@ -141,6 +167,7 @@ def build_params_list(samples: Sequence[Dict[str, Any]], seed: int) -> List[Tupl
             emo_audio_prompt=str(row["emo_wav"]) if row.get("emo_wav") else None,
             emo_alpha=float(row["default_emo_alpha"]) if row.get("default_emo_alpha") is not None else None,
             seed=int(seed),
+            do_sample=bool(do_sample),
         )
         pairs.append((sid, params))
     return pairs
@@ -174,7 +201,7 @@ def run_benchmark_for_batch_size(
     t0 = time.perf_counter()
     for batch in batches:
         params_batch = [pair[1] for pair in batch]
-        batch_results = engine.synthesize_batch(params_batch)
+        batch_results = engine.synthesize_batch(params_batch, max_batch_size=batch_size)
         for (sid, _), res in zip(batch, batch_results):
             results_by_id[sid] = res
 
@@ -288,6 +315,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional path to write JSON benchmark report.",
     )
     parser.add_argument(
+        "--greedy-parity",
+        action="store_true",
+        help=(
+            "Use greedy GPT decoding (do_sample=False) with fixed per-sample CFM noise "
+            "to verify mathematical B=1 vs B>1 parity and print Top-5 duration diff sample IDs."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Run offline validation using deterministic CPU mock engine (no GPU/weights loaded).",
@@ -307,7 +342,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not samples:
         raise SystemExit(f"Eval set is empty: {eval_path}")
 
-    sample_pairs = build_params_list(samples, seed=args.seed)
+    sample_pairs = build_params_list(samples, seed=args.seed, do_sample=not args.greedy_parity)
 
     if args.dry_run:
         engine: Any = DryRunMockEngine()
@@ -391,6 +426,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "eval_set": str(eval_path),
         "num_samples": len(sample_pairs),
         "seed": int(args.seed),
+        "greedy_parity": bool(args.greedy_parity),
         "dry_run": bool(args.dry_run),
         "profile": args.profile,
         "results": summaries,
@@ -406,6 +442,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"| {s['rtf']:.4f} | {s['peak_vram_gb']:.3f} "
             f"| {parity.get('duration_mae_s', 0.0):.4f} | {parity.get('wav_mean_rmse', 0.0):.6f} |"
         )
+
+    for s in summaries:
+        parity = s.get("parity_vs_b1", {})
+        top5 = parity.get("top5_duration_diff_samples") or []
+        if top5:
+            print(f"\nTop-5 max duration diff samples vs B=1 (B={s['micro_batch_size']}):")
+            for item in top5:
+                print(
+                    f"  - {item['sample_id']}: base={item['base_duration_s']:.4f}s "
+                    f"cand={item['cand_duration_s']:.4f}s diff={item['abs_diff_s']:.4f}s"
+                )
 
     if args.out_json:
         out_path = Path(args.out_json)
