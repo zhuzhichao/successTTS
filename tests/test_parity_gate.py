@@ -214,6 +214,108 @@ class TestASRMetricsAndCrosstalk(unittest.TestCase):
             self.assertFalse(report["gate_passed"])
             self.assertEqual(report["checkpoints"]["checkpoint4"]["crosstalk_count"], 3)
 
+    def test_asr_sampling_gate_passes_stochastic_variance_and_fails_crosstalk(self) -> None:
+        samples = [
+            {"sample_id": "s0", "text": "准备迎敌，别让他们靠近城门！"},
+            {"sample_id": "s1", "text": "放心，交给我来断后，你先撤离。"},
+            {"sample_id": "s2", "text": "前方的迷雾里好像有东西在移动。"},
+            {"sample_id": "s3", "text": "收到指令，立刻前往东南方高地支援。"},
+        ]
+        # B=1 and B=4 differ slightly on s0 (char_sim < 0.65) due to stochastic sampling,
+        # while median capped CER stays identical (0.0 vs 0.0) and crosstalk == 0.
+        b1 = {
+            "s0": "准备迎敌别让他们靠近城门",
+            "s1": "放心交给我来断后你先撤离",
+            "s2": "前方的迷雾里好像有东西在移动",
+            "s3": "收到指令立刻前往东南方高地支援",
+        }
+        b4_stochastic = {
+            "s0": "准备应战千万别让敌人靠近这城门吧",  # low char_sim vs b1, but no crosstalk
+            "s1": "放心交给我来断后你先撤离",
+            "s2": "前方的迷雾里好像有东西在移动",
+            "s3": "收到指令立刻前往东南方高地支援",
+        }
+        # Deterministic mode fails on low per-sample char_sim
+        det_res = vpg.evaluate_asr_readback_gate(samples, b1, b4_stochastic, sampling_gate=False)
+        self.assertFalse(det_res["passed"])
+
+        # Sampling mode passes (0 crosstalk, median capped CER B=N <= B=1 + 0.05)
+        samp_res = vpg.evaluate_asr_readback_gate(samples, b1, b4_stochastic, sampling_gate=True)
+        self.assertTrue(samp_res["passed"], samp_res["failures"])
+        self.assertEqual(samp_res["mode"], "sampling")
+        self.assertEqual(samp_res["crosstalk_count"], 0)
+
+        # Sampling mode MUST still fail on crosstalk!
+        b4_crosstalk = {
+            "s0": "准备迎敌别让他们靠近城门",
+            "s1": "准备迎敌别让他们靠近城门",
+            "s2": "前方的迷雾里好像有东西在移动",
+            "s3": "收到指令立刻前往东南方高地支援",
+        }
+        samp_ct = vpg.evaluate_asr_readback_gate(samples, b1, b4_crosstalk, sampling_gate=True)
+        self.assertFalse(samp_ct["passed"])
+        self.assertEqual(samp_ct["crosstalk_count"], 1)
+
+        # Sampling mode MUST fail if median capped CER regresses > +0.05
+        b4_garbled = {
+            "s0": "完全错误的内容一二三四五",
+            "s1": "完全错误的内容六七八九十",
+            "s2": "完全错误的内容甲乙丙丁戊",
+            "s3": "收到指令立刻前往东南方高地支援",
+        }
+        samp_bad_cer = vpg.evaluate_asr_readback_gate(samples, b1, b4_garbled, sampling_gate=True)
+        self.assertFalse(samp_bad_cer["passed"])
+        self.assertGreater(
+            samp_bad_cer["median_bn_capped_cer"],
+            samp_bad_cer["median_b1_capped_cer"] + 0.05,
+        )
+
+        # Verify CLI --asr-only --sampling-gate passes on stochastic variance
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            eval_path = root / "eval.jsonl"
+            with eval_path.open("w", encoding="utf-8") as fh:
+                for row in samples:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            wavs_dir = root / "wavs"
+            (wavs_dir / "b1").mkdir(parents=True)
+            (wavs_dir / "b4").mkdir(parents=True)
+            dummy_wav = _make_synth_result(0.2).wav_bytes
+            for row in samples:
+                sid = row["sample_id"]
+                (wavs_dir / "b1" / f"{sid}.wav").write_bytes(dummy_wav)
+                (wavs_dir / "b4" / f"{sid}.wav").write_bytes(dummy_wav)
+            out_json = root / "report_sampling.json"
+
+            def _fake_transcribe(wav_paths_by_id: Dict[str, Path], asr_model_path: str, device: str = "cuda:0"):
+                first_path = next(iter(wav_paths_by_id.values()))
+                return dict(b1) if first_path.parent.name == "b1" else dict(b4_stochastic)
+
+            with mock.patch.object(vpg, "transcribe_wavs_with_whisper", side_effect=_fake_transcribe):
+                rc = vpg.main(
+                    [
+                        "--eval-set",
+                        str(eval_path),
+                        "--limit",
+                        "4",
+                        "--batch-size",
+                        "4",
+                        "--asr-only",
+                        "--sampling-gate",
+                        "--wavs-dir",
+                        str(wavs_dir),
+                        "--asr-model",
+                        "/fake/whisper",
+                        "--out-json",
+                        str(out_json),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(report["gate_passed"])
+            self.assertTrue(report["sampling_gate"])
+            self.assertEqual(report["checkpoints"]["checkpoint4"]["mode"], "sampling")
+
 
 class TestCheckpoint123Gating(unittest.TestCase):
     def test_checkpoint1_passes_with_small_single_sample_drift(self) -> None:
@@ -255,18 +357,66 @@ class TestCheckpoint123Gating(unittest.TestCase):
         self.assertFalse(cp1_dur["passed"])
         self.assertGreater(cp1_dur["max_dur_diff_s"], 0.15)
 
+    def test_checkpoint1_fails_immediately_on_step0_divergence(self) -> None:
+        # 7/8 exact match (0.875 >= 0.85) and dur_diff == 0.0, but s7 diverges at step 0 -> MUST FAIL
+        b1: Dict[str, SynthesisResult] = {}
+        bn: Dict[str, SynthesisResult] = {}
+        for i in range(8):
+            sid = f"s{i}"
+            b1[sid] = _make_synth_result(1.0, exported_codes=[[10, 20, 30, 40]])
+            if i == 7:
+                bn[sid] = _make_synth_result(1.0, exported_codes=[[99, 20, 30, 40]])
+            else:
+                bn[sid] = _make_synth_result(1.0, exported_codes=[[10, 20, 30, 40]])
+
+        cp1 = vpg.evaluate_checkpoint1_codes(b1, bn)
+        self.assertFalse(cp1["passed"])
+        self.assertAlmostEqual(cp1["exact_match_rate"], 0.875)
+        self.assertEqual(cp1["earliest_diverge_step"], 0)
+        self.assertTrue(any("earliest_diverge_step == 0" in f for f in cp1["failures"]))
+
     def test_checkpoint2_latent_gating(self) -> None:
         rng = np.random.default_rng(123)
         base = rng.standard_normal((12, 32)).astype(np.float32)
 
-        # Pass: tiny numerical noise
+        # Pass: tiny numerical noise on unpadded row
         cand_ok = base + rng.normal(0.0, 1e-5, size=base.shape).astype(np.float32)
-        cp2_ok = vpg.evaluate_checkpoint2_latent({"s0": [base]}, {"s0": [cand_ok]})
+        cp2_ok = vpg.evaluate_checkpoint2_latent(
+            {"s0": [base]}, {"s0": [cand_ok]}, is_padded_by_id={"s0": False}
+        )
         self.assertTrue(cp2_ok["passed"], cp2_ok["failures"])
-        self.assertGreaterEqual(cp2_ok["min_cosine_sim"], 0.9999)
-        self.assertLess(cp2_ok["max_abs_diff"], 1e-2)
+        self.assertGreaterEqual(cp2_ok["min_cosine_sim"], 0.99999)
+        self.assertLessEqual(cp2_ok["max_rel_l2"], 2e-3)
+        self.assertLess(cp2_ok["max_abs_diff"], 1e-3)
+        self.assertEqual(cp2_ok["warnings"], [])
 
-        # Fail: large max_abs_diff
+        # Padded row with 0.015 spike on 1 element -> rel_l2 <= 2e-3, cos >= 0.99999,
+        # max_abs < 0.03 -> PASS with warning (>= 0.01)
+        cand_padded_warn = base.copy()
+        cand_padded_warn[0, 0] += 0.015
+        cp2_padded_ok = vpg.evaluate_checkpoint2_latent(
+            {"s0": [base]}, {"s0": [cand_padded_warn]}, is_padded_by_id={"s0": True}
+        )
+        self.assertTrue(cp2_padded_ok["passed"], cp2_padded_ok["failures"])
+        self.assertEqual(len(cp2_padded_ok["warnings"]), 1)
+        self.assertTrue(cp2_padded_ok["per_sample"][0]["is_padded"])
+
+        # Same 0.015 spike on UNPADDED row -> MUST FAIL unpadded_max_abs_diff_limit (1e-3)
+        cp2_unpadded_fail = vpg.evaluate_checkpoint2_latent(
+            {"s0": [base]}, {"s0": [cand_padded_warn]}, is_padded_by_id={"s0": False}
+        )
+        self.assertFalse(cp2_unpadded_fail["passed"])
+        self.assertTrue(any("unpadded" in f for f in cp2_unpadded_fail["failures"]))
+
+        # Fail: rel_l2 > 2e-3 even when max_abs_diff < 0.03
+        cand_rel_l2_fail = base * 1.005  # rel_l2 = 0.005 > 2e-3, cos_sim = 1.0
+        cp2_rel_l2 = vpg.evaluate_checkpoint2_latent(
+            {"s0": [base]}, {"s0": [cand_rel_l2_fail]}, is_padded_by_id={"s0": True}
+        )
+        self.assertFalse(cp2_rel_l2["passed"])
+        self.assertTrue(any("rel_l2" in f for f in cp2_rel_l2["failures"]))
+
+        # Fail: large max_abs_diff >= 0.03
         cand_drift = base.copy()
         cand_drift[0, 0] += 0.05
         cp2_drift = vpg.evaluate_checkpoint2_latent({"s0": [base]}, {"s0": [cand_drift]})
@@ -288,9 +438,20 @@ class TestCheckpoint123Gating(unittest.TestCase):
         )
         self.assertTrue(cp3_ok["passed"], cp3_ok["failures"])
         self.assertEqual(cp3_ok["max_dur_diff_s"], 0.0)
+        self.assertEqual(cp3_ok["max_sample_count_diff"], 0)
+        self.assertGreaterEqual(cp3_ok["min_mel_cosine_sim"], 0.99995)
+        self.assertIsNotNone(cp3_ok["max_mel_rmse"])
         self.assertLess(cp3_ok["max_wav_rmse"], 1e-2)
 
-        # Fail: waveform differs (RMSE >= 1e-2)
+        # Fail: mel cosine_sim < 0.99995 (hard gate even when WAVs match!)
+        mel_bad = mel + rng.normal(0.0, 0.05, size=mel.shape).astype(np.float32)
+        cp3_bad_mel = vpg.evaluate_checkpoint3_cfm_and_wav(
+            {"s0": [mel]}, {"s0": [mel_bad]}, b1_res, bn_res_ok
+        )
+        self.assertFalse(cp3_bad_mel["passed"])
+        self.assertTrue(any("mel_cosine_sim" in f for f in cp3_bad_mel["failures"]))
+
+        # Fail: waveform differs (RMSE >= 0.03)
         bn_res_bad_wav = {"s0": _make_synth_result(0.5, freq_hz=450.0)}
         cp3_bad_wav = vpg.evaluate_checkpoint3_cfm_and_wav(
             {"s0": [mel]}, {"s0": [mel]}, b1_res, bn_res_bad_wav
@@ -303,6 +464,7 @@ class TestCheckpoint123Gating(unittest.TestCase):
             {"s0": [mel]}, {"s0": [mel]}, b1_res, bn_res_bad_dur
         )
         self.assertFalse(cp3_bad_dur["passed"])
+        self.assertGreater(cp3_bad_dur["max_sample_count_diff"], 0)
 
 
 class TestEndToEndCaptureOnMockEngine(unittest.TestCase):
@@ -453,25 +615,64 @@ class TestEndToEndCaptureOnMockEngine(unittest.TestCase):
         b1_inj, b1_lat, b1_mel = vpg.run_batch_with_capture(
             engine, inj_pairs, batch_size=1, capture_codes_by_id=b1_codes
         )
+        b4_is_padded: Dict[str, bool] = {}
         b4_inj, b4_lat, b4_mel = vpg.run_batch_with_capture(
-            engine, inj_pairs, batch_size=4, capture_codes_by_id=b1_codes
+            engine, inj_pairs, batch_size=4, capture_codes_by_id=b1_codes, is_padded_out=b4_is_padded
         )
         self.assertEqual(set(b1_lat.keys()), {"u0", "u1", "u2", "u3"})
         self.assertEqual(set(b4_lat.keys()), {"u0", "u1", "u2", "u3"})
         self.assertEqual(set(b1_mel.keys()), {"u0", "u1", "u2", "u3"})
         self.assertEqual(set(b4_mel.keys()), {"u0", "u1", "u2", "u3"})
+        self.assertEqual(set(b4_is_padded.keys()), {"u0", "u1", "u2", "u3"})
 
-        cp2 = vpg.evaluate_checkpoint2_latent(b1_lat, b4_lat)
+        cp2 = vpg.evaluate_checkpoint2_latent(b1_lat, b4_lat, is_padded_by_id=b4_is_padded)
         cp3 = vpg.evaluate_checkpoint3_cfm_and_wav(b1_mel, b4_mel, b1_inj, b4_inj)
         self.assertTrue(cp2["passed"], cp2["failures"])
         self.assertTrue(cp3["passed"], cp3["failures"])
         self.assertGreaterEqual(cp2["min_cosine_sim"], 0.99999)
+        self.assertLessEqual(cp2["max_rel_l2"], 2e-3)
+        self.assertGreaterEqual(cp3["min_mel_cosine_sim"], 0.99995)
         self.assertLess(cp3["max_wav_rmse"], 1e-4)
         self.assertEqual(cp3["max_dur_diff_s"], 0.0)
+        self.assertEqual(cp3["max_sample_count_diff"], 0)
 
         # Ensure forward pre-hooks were cleanly removed after capture
         self.assertEqual(len(engine.model.s2mel.models["gpt_layer"]._forward_pre_hooks), 0)
         self.assertEqual(len(engine.model.bigvgan._forward_pre_hooks), 0)
+
+    def test_upstream_comparison_bypasses_frontend_adapter(self) -> None:
+        engine = self._build_mock_engine()
+        sentinel_adapter = mock.MagicMock()
+        engine.frontend_adapter = sentinel_adapter
+
+        seen_adapter_during_synth: List[Any] = []
+        orig_synth = engine.synthesize
+
+        def _spy_synth(params, preloaded=None):
+            seen_adapter_during_synth.append(engine.frontend_adapter)
+            self.assertFalse(params.do_sample)
+            self.assertEqual(params.num_beams, 1)
+            return orig_synth(params, preloaded=preloaded)
+
+        def _fake_infer(**kwargs):
+            self.assertFalse(kwargs["do_sample"])
+            self.assertEqual(kwargs["num_beams"], 1)
+            out_path = Path(kwargs["output_path"])
+            out_path.write_bytes(_make_synth_result(0.2).wav_bytes)
+
+        engine.model.infer = _fake_infer
+        samples = vpg.normalize_eval_rows(
+            [{"id": "u0", "text": "FIB收到指令。", "ref_wav": "mock_ref.wav"}]
+        )
+        pairs = vpg.build_greedy_params_list(samples, seed=42, export_codes=True)
+
+        with mock.patch.object(engine, "synthesize", side_effect=_spy_synth):
+            up = vpg.run_upstream_comparison(engine, pairs, b1_results={}, limit=1)
+
+        self.assertTrue(up["frontend_v2_bypassed"])
+        self.assertEqual(seen_adapter_during_synth, [None])
+        # Restored after comparison
+        self.assertIs(engine.frontend_adapter, sentinel_adapter)
 
 
 if __name__ == "__main__":

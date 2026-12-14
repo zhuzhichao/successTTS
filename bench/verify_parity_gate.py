@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
-"""P0 3-Checkpoint Tensor Parity & ASR Readback Gate for successTTS.
+"""P0/P1 3-Checkpoint Tensor Parity & ASR Readback Gate for successTTS.
 
 Verifies mathematical & perceptual parity between B=1 and micro-batched B=N:
   - Checkpoint 1 (Greedy Discrete Codes):
       B=1 vs B=N greedy (do_sample=False, num_beams=1) code sequence equality,
       first_diverge_step, code length diff, and duration diff.
-      Gate: max dur_diff <= 0.15s AND code_exact_match_rate >= 0.85.
+      Gate: max dur_diff <= 0.15s AND code_exact_match_rate >= 0.85 AND
+      earliest_diverge_step != 0.
   - Checkpoint 2 (Injected B=1 Codes -> Batched 2nd GPT Latent Forward):
       Feed B=1's exact codes into both B=1 and B=N and compare per-sample
-      GPT latent tensors (max_abs_diff, cosine_sim).
-      Gate: cosine_sim >= 0.9999 AND max_abs_diff < 1e-2 for all samples.
+      GPT latent tensors (max_abs_diff, rel_l2, cosine_sim, is_padded).
+      Gate: min_cosine_sim >= 0.99999 AND max_rel_l2 <= 2e-3 AND
+      max_abs_diff < 0.03 (warn >= 0.01) AND unpadded max_abs_diff < 1e-3.
   - Checkpoint 3 (Injected B=1 Codes + Fixed Noise -> Batched CFM Mel & Waveform):
       With injected B=1 codes and identical per-sample seed, compare per-sample
-      CFM mel tensors (max_abs_diff, cosine_sim) and final waveforms (wav_rmse, dur_diff).
-      Gate: wav_rmse < 1e-2 AND dur_diff == 0.0 for all samples.
+      CFM mel tensors (max_abs_diff, mel_rmse, cosine_sim) and final waveforms
+      (wav_rmse, dur_diff, sample_count_diff).
+      Gate: min_mel_cos >= 0.99995 AND max_wav_rmse < 0.03 (warn >= 0.01) AND
+      max_dur_diff == 0.0 AND sample_count_diff == 0.
   - Checkpoint 4 (ASR Readback Gate, optional when --asr-model is set):
       Unload TTS from GPU, transcribe B=1 and B=N WAVs with local HF Whisper
-      (language="zh"), verify zero crosstalk and high B=N vs B=1 transcript similarity.
-      Gate: 0 crosstalk AND mean B=N vs B=1 char_sim >= 0.90 AND
-      no non-verbal-exempt sample < 0.65.
+      (language="zh"), verify zero crosstalk and transcript parity:
+      - Deterministic mode (default): 0 crosstalk AND mean char_sim >= 0.90 AND
+        non-exempt min_sim >= 0.65.
+      - Sampling mode (--sampling-gate): 0 crosstalk AND median capped CER
+        (min(cer, 1.0)) of B=N <= B=1 + 0.05.
 """
 
 from __future__ import annotations
@@ -139,7 +145,7 @@ def _to_numpy_float32(tensor_or_arr: Any) -> np.ndarray:
 
 
 def compute_tensor_parity(base: np.ndarray, cand: np.ndarray) -> Dict[str, Any]:
-    """Compute max_abs_diff, cosine_sim, and rmse between two float32 numpy arrays."""
+    """Compute max_abs_diff, cosine_sim, rel_l2, and rmse between two float32 numpy arrays."""
     a = np.asarray(base, dtype=np.float32)
     b = np.asarray(cand, dtype=np.float32)
     shape_match = tuple(a.shape) == tuple(b.shape)
@@ -150,6 +156,7 @@ def compute_tensor_parity(base: np.ndarray, cand: np.ndarray) -> Dict[str, Any]:
             "cand_shape": list(b.shape),
             "max_abs_diff": float("inf"),
             "cosine_sim": 0.0,
+            "rel_l2": float("inf"),
             "rmse": float("inf"),
         }
     if a.size == 0:
@@ -159,6 +166,7 @@ def compute_tensor_parity(base: np.ndarray, cand: np.ndarray) -> Dict[str, Any]:
             "cand_shape": list(b.shape),
             "max_abs_diff": 0.0,
             "cosine_sim": 1.0,
+            "rel_l2": 0.0,
             "rmse": 0.0,
         }
     diff = b - a
@@ -168,6 +176,7 @@ def compute_tensor_parity(base: np.ndarray, cand: np.ndarray) -> Dict[str, Any]:
     fb = b.reshape(-1).astype(np.float64)
     na = float(np.linalg.norm(fa))
     nb = float(np.linalg.norm(fb))
+    rel_l2 = float(np.linalg.norm(fb - fa) / (na + 1e-12))
     if na == 0.0 and nb == 0.0:
         cos_sim = 1.0
     elif na == 0.0 or nb == 0.0:
@@ -181,6 +190,7 @@ def compute_tensor_parity(base: np.ndarray, cand: np.ndarray) -> Dict[str, Any]:
         "cand_shape": list(b.shape),
         "max_abs_diff": max_abs,
         "cosine_sim": cos_sim,
+        "rel_l2": rel_l2,
         "rmse": rmse,
     }
 
@@ -262,6 +272,10 @@ def evaluate_checkpoint1_codes(
             f"CP1: exact_match_rate={exact_match_rate:.4f} < {min_exact_match_rate:.4f} "
             f"(earliest_diverge_step={earliest_diverge})"
         )
+    if earliest_diverge == 0:
+        failures.append(
+            "CP1: earliest_diverge_step == 0 (step-0 divergence indicates a systemic conditioning/masking bug)"
+        )
 
     return {
         "name": "checkpoint1_greedy_codes",
@@ -269,6 +283,7 @@ def evaluate_checkpoint1_codes(
         "thresholds": {
             "max_dur_diff_s": float(max_dur_diff_s),
             "min_exact_match_rate": float(min_exact_match_rate),
+            "forbid_step0_divergence": True,
         },
         "num_samples": len(b1_results),
         "compared_codes": int(compared_codes),
@@ -285,14 +300,21 @@ def evaluate_checkpoint1_codes(
 def evaluate_checkpoint2_latent(
     b1_latents: Dict[str, List[np.ndarray]],
     bn_latents: Dict[str, List[np.ndarray]],
-    min_cosine_sim: float = 0.9999,
-    max_abs_diff_limit: float = 1e-2,
+    min_cosine_sim: float = 0.99999,
+    max_rel_l2_limit: float = 2e-3,
+    max_abs_diff_limit: float = 0.03,
+    max_abs_diff_warn: float = 0.01,
+    unpadded_max_abs_diff_limit: float = 1e-3,
+    is_padded_by_id: Optional[Dict[str, bool]] = None,
 ) -> Dict[str, Any]:
     """Checkpoint 2: Injected B=1 codes -> Batched 2nd GPT latent forward parity."""
     per_sample: List[Dict[str, Any]] = []
     failures: List[str] = []
+    warnings_list: List[str] = []
     min_cos_all = 1.0
+    max_rel_l2_all = 0.0
     max_abs_all = 0.0
+    max_unpadded_abs_all = 0.0
 
     if not b1_latents:
         failures.append("CP2: no B=1 latents captured")
@@ -310,6 +332,7 @@ def evaluate_checkpoint2_latent(
 
         sample_max_abs = 0.0
         sample_min_cos = 1.0
+        sample_max_rel_l2 = 0.0
         sample_shape_ok = True
         for seg_idx, (t1, tn) in enumerate(zip(b1_segs, bn_segs)):
             metrics = compute_tensor_parity(t1, tn)
@@ -321,18 +344,39 @@ def evaluate_checkpoint2_latent(
                 )
             sample_max_abs = max(sample_max_abs, float(metrics["max_abs_diff"]))
             sample_min_cos = min(sample_min_cos, float(metrics["cosine_sim"]))
+            sample_max_rel_l2 = max(sample_max_rel_l2, float(metrics["rel_l2"]))
 
         min_cos_all = min(min_cos_all, sample_min_cos)
+        max_rel_l2_all = max(max_rel_l2_all, sample_max_rel_l2)
         max_abs_all = max(max_abs_all, sample_max_abs)
+
+        is_padded: Optional[bool] = (
+            bool(is_padded_by_id.get(sid, False)) if is_padded_by_id is not None else None
+        )
+        if is_padded is False:
+            max_unpadded_abs_all = max(max_unpadded_abs_all, sample_max_abs)
 
         if sample_shape_ok:
             if sample_min_cos < float(min_cosine_sim):
                 failures.append(
-                    f"CP2 {sid}: latent cosine_sim={sample_min_cos:.6f} < {min_cosine_sim:.6f}"
+                    f"CP2 {sid}: latent cosine_sim={sample_min_cos:.8f} < {min_cosine_sim:.8f}"
+                )
+            if sample_max_rel_l2 > float(max_rel_l2_limit):
+                failures.append(
+                    f"CP2 {sid}: latent rel_l2={sample_max_rel_l2:.6f} > {max_rel_l2_limit:.6f}"
+                )
+            if is_padded is False and sample_max_abs >= float(unpadded_max_abs_diff_limit):
+                failures.append(
+                    f"CP2 {sid}: unpadded latent max_abs_diff={sample_max_abs:.6f} >= {unpadded_max_abs_diff_limit:.6f}"
                 )
             if sample_max_abs >= float(max_abs_diff_limit):
                 failures.append(
                     f"CP2 {sid}: latent max_abs_diff={sample_max_abs:.6f} >= {max_abs_diff_limit:.6f}"
+                )
+            elif sample_max_abs >= float(max_abs_diff_warn):
+                warnings_list.append(
+                    f"CP2 {sid}: latent max_abs_diff={sample_max_abs:.6f} >= warn {max_abs_diff_warn:.6f} "
+                    f"(is_padded={is_padded})"
                 )
 
         per_sample.append(
@@ -340,7 +384,9 @@ def evaluate_checkpoint2_latent(
                 "sample_id": sid,
                 "num_segments": len(b1_segs),
                 "shape_match": sample_shape_ok,
+                "is_padded": is_padded,
                 "cosine_sim": round(sample_min_cos, 8),
+                "rel_l2": round(sample_max_rel_l2, 8) if np.isfinite(sample_max_rel_l2) else None,
                 "max_abs_diff": round(sample_max_abs, 8) if np.isfinite(sample_max_abs) else None,
             }
         )
@@ -350,11 +396,19 @@ def evaluate_checkpoint2_latent(
         "passed": len(failures) == 0,
         "thresholds": {
             "min_cosine_sim": float(min_cosine_sim),
+            "max_rel_l2_limit": float(max_rel_l2_limit),
             "max_abs_diff_limit": float(max_abs_diff_limit),
+            "max_abs_diff_warn": float(max_abs_diff_warn),
+            "unpadded_max_abs_diff_limit": float(unpadded_max_abs_diff_limit),
         },
         "num_samples": len(b1_latents),
         "min_cosine_sim": round(min_cos_all, 8),
+        "max_rel_l2": round(max_rel_l2_all, 8) if np.isfinite(max_rel_l2_all) else None,
         "max_abs_diff": round(max_abs_all, 8) if np.isfinite(max_abs_all) else None,
+        "max_unpadded_abs_diff": (
+            round(max_unpadded_abs_all, 8) if np.isfinite(max_unpadded_abs_all) else None
+        ),
+        "warnings": warnings_list,
         "failures": failures,
         "per_sample": per_sample,
     }
@@ -365,16 +419,21 @@ def evaluate_checkpoint3_cfm_and_wav(
     bn_mels: Dict[str, List[np.ndarray]],
     b1_results: Dict[str, SynthesisResult],
     bn_results: Dict[str, SynthesisResult],
-    max_wav_rmse: float = 1e-2,
+    min_mel_cosine_sim: float = 0.99995,
+    max_wav_rmse: float = 0.03,
+    max_wav_rmse_warn: float = 0.01,
     max_dur_diff_s: float = 0.0,
 ) -> Dict[str, Any]:
     """Checkpoint 3: Injected B=1 codes + fixed noise -> Batched CFM mel & waveform parity."""
     per_sample: List[Dict[str, Any]] = []
     failures: List[str] = []
+    warnings_list: List[str] = []
     max_wav_rmse_all = 0.0
     max_dur_diff_all = 0.0
+    max_sample_count_diff_all = 0
     min_mel_cos_all = 1.0
     max_mel_abs_all = 0.0
+    max_mel_rmse_all = 0.0
 
     if not b1_results:
         failures.append("CP3: no B=1 results to compare")
@@ -395,9 +454,12 @@ def evaluate_checkpoint3_cfm_and_wav(
 
         w_base, _ = decode_wav_float32(base_res.wav_bytes)
         w_cand, _ = decode_wav_float32(cand_res.wav_bytes)
-        if w_base.shape != w_cand.shape:
+        sample_count_diff = abs(int(w_cand.shape[0]) - int(w_base.shape[0]))
+        max_sample_count_diff_all = max(max_sample_count_diff_all, sample_count_diff)
+        if sample_count_diff != 0:
             failures.append(
-                f"CP3 {sid}: wav sample count mismatch B=1={w_base.shape[0]} vs B=N={w_cand.shape[0]}"
+                f"CP3 {sid}: wav sample count mismatch B=1={w_base.shape[0]} vs B=N={w_cand.shape[0]} "
+                f"(sample_count_diff={sample_count_diff})"
             )
             n = min(w_base.shape[0], w_cand.shape[0])
             wav_rmse = (
@@ -414,29 +476,55 @@ def evaluate_checkpoint3_cfm_and_wav(
         max_wav_rmse_all = max(max_wav_rmse_all, wav_rmse)
         if wav_rmse >= float(max_wav_rmse):
             failures.append(f"CP3 {sid}: wav_rmse={wav_rmse:.6f} >= {max_wav_rmse:.6f}")
+        elif wav_rmse >= float(max_wav_rmse_warn):
+            warnings_list.append(
+                f"CP3 {sid}: wav_rmse={wav_rmse:.6f} >= warn {max_wav_rmse_warn:.6f}"
+            )
 
-        # Mel comparison (diagnostic + shape sanity)
+        # Mel comparison (hard gate on min_mel_cosine_sim + shape sanity + mel_rmse)
         b1_mel_segs = b1_mels.get(sid) or []
         bn_mel_segs = bn_mels.get(sid) or []
         sample_mel_max_abs = 0.0
         sample_mel_min_cos = 1.0
+        sample_mel_max_rmse = 0.0
         mel_compared = False
         if b1_mel_segs and bn_mel_segs and len(b1_mel_segs) == len(bn_mel_segs):
             mel_compared = True
-            for m1, mn in zip(b1_mel_segs, bn_mel_segs):
+            for seg_idx, (m1, mn) in enumerate(zip(b1_mel_segs, bn_mel_segs)):
                 m_metrics = compute_tensor_parity(m1, mn)
+                if not m_metrics["shape_match"]:
+                    failures.append(
+                        f"CP3 {sid} seg[{seg_idx}]: mel shape mismatch "
+                        f"B=1={m_metrics['base_shape']} vs B=N={m_metrics['cand_shape']}"
+                    )
                 sample_mel_max_abs = max(sample_mel_max_abs, float(m_metrics["max_abs_diff"]))
                 sample_mel_min_cos = min(sample_mel_min_cos, float(m_metrics["cosine_sim"]))
+                sample_mel_max_rmse = max(sample_mel_max_rmse, float(m_metrics["rmse"]))
             min_mel_cos_all = min(min_mel_cos_all, sample_mel_min_cos)
             max_mel_abs_all = max(max_mel_abs_all, sample_mel_max_abs)
+            max_mel_rmse_all = max(max_mel_rmse_all, sample_mel_max_rmse)
+            if sample_mel_min_cos < float(min_mel_cosine_sim):
+                failures.append(
+                    f"CP3 {sid}: mel_cosine_sim={sample_mel_min_cos:.8f} < {min_mel_cosine_sim:.8f}"
+                )
+        else:
+            failures.append(
+                f"CP3 {sid}: missing or mismatched mel segments (B=1={len(b1_mel_segs)}, B=N={len(bn_mel_segs)})"
+            )
 
         per_sample.append(
             {
                 "sample_id": sid,
                 "dur_diff_s": round(dur_diff, 6),
+                "sample_count_diff": int(sample_count_diff),
                 "wav_rmse": round(wav_rmse, 8) if np.isfinite(wav_rmse) else None,
                 "mel_compared": mel_compared,
                 "mel_cosine_sim": round(sample_mel_min_cos, 8) if mel_compared else None,
+                "mel_rmse": (
+                    round(sample_mel_max_rmse, 8)
+                    if (mel_compared and np.isfinite(sample_mel_max_rmse))
+                    else None
+                ),
                 "mel_max_abs_diff": (
                     round(sample_mel_max_abs, 8)
                     if (mel_compared and np.isfinite(sample_mel_max_abs))
@@ -449,14 +537,20 @@ def evaluate_checkpoint3_cfm_and_wav(
         "name": "checkpoint3_cfm_mel_and_wav",
         "passed": len(failures) == 0,
         "thresholds": {
+            "min_mel_cosine_sim": float(min_mel_cosine_sim),
             "max_wav_rmse": float(max_wav_rmse),
+            "max_wav_rmse_warn": float(max_wav_rmse_warn),
             "max_dur_diff_s": float(max_dur_diff_s),
+            "max_sample_count_diff": 0,
         },
         "num_samples": len(b1_results),
         "max_wav_rmse": round(max_wav_rmse_all, 8) if np.isfinite(max_wav_rmse_all) else None,
         "max_dur_diff_s": round(max_dur_diff_all, 6),
+        "max_sample_count_diff": int(max_sample_count_diff_all),
         "min_mel_cosine_sim": round(min_mel_cos_all, 8),
+        "max_mel_rmse": round(max_mel_rmse_all, 8) if np.isfinite(max_mel_rmse_all) else None,
         "max_mel_abs_diff": round(max_mel_abs_all, 8) if np.isfinite(max_mel_abs_all) else None,
+        "warnings": warnings_list,
         "failures": failures,
         "per_sample": per_sample,
     }
@@ -591,12 +685,81 @@ def _encode_raw_segments_to_result(
     )
 
 
+def _compute_batch_padding_flags(
+    engine: SuccessTTSEngine,
+    batch: Sequence[Tuple[str, SynthesisParams]],
+    results_by_id: Dict[str, SynthesisResult],
+    capture_codes_by_id: Optional[Dict[str, List[List[int]]]] = None,
+) -> Dict[str, bool]:
+    """Determine whether each sample in a micro-batch underwent right/left padding.
+
+    A sample in a ``len(batch) == 1`` batch is never padded. In a ``len(batch) > 1``
+    batch, a sample is marked ``is_padded=True`` if its speaker/emotion conditioning
+    length, text length, or code length is strictly shorter than the batch maximum.
+    """
+    if len(batch) <= 1:
+        return {sid: False for sid, _ in batch}
+
+    from successtts.engine import _file_cache_key
+
+    spk_lens: List[int] = []
+    emo_lens: List[int] = []
+    text_lens: List[int] = []
+    code_lens: List[int] = []
+
+    for sid, params in batch:
+        # Speaker & emotion conditioning lengths (dim 1 of cached [1, T, D] tensors)
+        spk_key = _file_cache_key(params.spk_audio_prompt)
+        spk_entry = engine.spk_cache.get(spk_key) if hasattr(engine, "spk_cache") else None
+        spk_len = int(spk_entry[0].shape[1]) if (spk_entry is not None and spk_entry[0].ndim >= 2) else 0
+        spk_lens.append(spk_len)
+
+        if params.emo_audio_prompt:
+            emo_key = _file_cache_key(params.emo_audio_prompt)
+            if emo_key == spk_key:
+                emo_len = spk_len
+            else:
+                emo_entry = engine.emo_cache.get(emo_key) if hasattr(engine, "emo_cache") else None
+                emo_len = int(emo_entry.shape[1]) if (emo_entry is not None and emo_entry.ndim >= 2) else spk_len
+        else:
+            emo_len = spk_len
+        emo_lens.append(emo_len)
+
+        text_lens.append(len(params.text.strip()))
+
+        if capture_codes_by_id is not None and sid in capture_codes_by_id:
+            segs = capture_codes_by_id[sid]
+            code_len = max((len(s) for s in segs), default=0)
+        else:
+            res = results_by_id.get(sid)
+            seg_lens = (res.save_evidence or {}).get("segment_code_lens") if res is not None else None
+            code_len = max((int(x) for x in seg_lens), default=0) if seg_lens else 0
+        code_lens.append(code_len)
+
+    max_spk = max(spk_lens) if spk_lens else 0
+    max_emo = max(emo_lens) if emo_lens else 0
+    max_text = max(text_lens) if text_lens else 0
+    max_code = max(code_lens) if code_lens else 0
+
+    flags: Dict[str, bool] = {}
+    for idx, (sid, _) in enumerate(batch):
+        padded = (
+            (max_spk > 0 and spk_lens[idx] < max_spk)
+            or (max_emo > 0 and emo_lens[idx] < max_emo)
+            or (max_text > 0 and text_lens[idx] < max_text)
+            or (max_code > 0 and code_lens[idx] < max_code)
+        )
+        flags[sid] = bool(padded)
+    return flags
+
+
 def run_batch_with_capture(
     engine: SuccessTTSEngine,
     sample_pairs: Sequence[Tuple[str, SynthesisParams]],
     batch_size: int,
     max_len_ratio: float = 1.5,
     capture_codes_by_id: Optional[Dict[str, List[List[int]]]] = None,
+    is_padded_out: Optional[Dict[str, bool]] = None,
 ) -> Tuple[Dict[str, SynthesisResult], Dict[str, List[np.ndarray]], Dict[str, List[np.ndarray]]]:
     """Run B=1 or B=N synthesis, optionally capturing GPT latents & CFM mels when ``capture_codes_by_id`` is given."""
     batcher: LengthBucketBatcher[Tuple[str, SynthesisParams]] = LengthBucketBatcher(
@@ -647,6 +810,16 @@ def run_batch_with_capture(
                     results_by_id[sid] = _encode_raw_segments_to_result(
                         raw_segs, params, ev, timings, infer_v2_sha256=sha
                     )
+
+        if is_padded_out is not None:
+            is_padded_out.update(
+                _compute_batch_padding_flags(
+                    engine=engine,
+                    batch=batch,
+                    results_by_id=results_by_id,
+                    capture_codes_by_id=capture_codes_by_id,
+                )
+            )
 
         for sid, lat_list in batch_latents.items():
             all_latents[sid] = lat_list
@@ -752,8 +925,16 @@ def evaluate_asr_readback_gate(
     min_sample_sim: float = 0.65,
     crosstalk_sim_threshold: float = 0.60,
     crosstalk_margin: float = 0.15,
+    sampling_gate: bool = False,
+    max_median_cer_delta: float = 0.05,
 ) -> Dict[str, Any]:
-    """Checkpoint 4: ASR readback & zero-crosstalk gate."""
+    """Checkpoint 4: ASR readback & zero-crosstalk gate.
+
+    - Deterministic mode (``sampling_gate=False``):
+        0 crosstalk AND mean B=N vs B=1 char_sim >= 0.90 AND non-exempt min_sim >= 0.65.
+    - Sampling mode (``sampling_gate=True``):
+        0 crosstalk AND median capped CER (``min(cer, 1.0)``) of B=N <= B=1 + 0.05.
+    """
     per_sample: List[Dict[str, Any]] = []
     failures: List[str] = []
     crosstalk_events: List[Dict[str, Any]] = []
@@ -761,6 +942,8 @@ def evaluate_asr_readback_gate(
     all_sims: List[float] = []
     b1_cers: List[float] = []
     bn_cers: List[float] = []
+    b1_capped_cers: List[float] = []
+    bn_capped_cers: List[float] = []
 
     target_by_id = {str(r["sample_id"]): str(r.get("text", "")) for r in samples}
     sample_ids = [str(r["sample_id"]) for r in samples]
@@ -777,6 +960,8 @@ def evaluate_asr_readback_gate(
 
         cer_b1 = compute_cer(target, t_b1)
         cer_bn = compute_cer(target, t_bn)
+        capped_cer_b1 = min(cer_b1, 1.0)
+        capped_cer_bn = min(cer_bn, 1.0)
         overlap_b1 = compute_char_overlap(target, t_b1)
         overlap_bn = compute_char_overlap(target, t_bn)
         bn_vs_b1_sim = compute_char_similarity(t_b1, t_bn)
@@ -786,10 +971,12 @@ def evaluate_asr_readback_gate(
 
         b1_cers.append(cer_b1)
         bn_cers.append(cer_bn)
+        b1_capped_cers.append(capped_cer_b1)
+        bn_capped_cers.append(capped_cer_bn)
         all_sims.append(bn_vs_b1_sim)
         if not exempt:
             non_exempt_sims.append(bn_vs_b1_sim)
-            if bn_vs_b1_sim < float(min_sample_sim):
+            if not sampling_gate and bn_vs_b1_sim < float(min_sample_sim):
                 failures.append(
                     f"CP4 {sid}: B=N vs B=1 char_sim={bn_vs_b1_sim:.4f} < {min_sample_sim:.4f} "
                     f"(b1={t_b1!r}, bn={t_bn!r})"
@@ -856,8 +1043,17 @@ def evaluate_asr_readback_gate(
     sim_pool = non_exempt_sims if non_exempt_sims else all_sims
     mean_sim = float(np.mean(sim_pool)) if sim_pool else 0.0
     min_sim = float(np.min(sim_pool)) if sim_pool else 0.0
+    median_b1_capped_cer = float(np.median(b1_capped_cers)) if b1_capped_cers else 0.0
+    median_bn_capped_cer = float(np.median(bn_capped_cers)) if bn_capped_cers else 0.0
+
     if not sim_pool:
         failures.append("CP4: no transcripts evaluated")
+    elif sampling_gate:
+        if median_bn_capped_cer > median_b1_capped_cer + float(max_median_cer_delta) + 1e-12:
+            failures.append(
+                f"CP4 (sampling): median capped CER B=N ({median_bn_capped_cer:.4f}) > "
+                f"B=1 ({median_b1_capped_cer:.4f}) + {max_median_cer_delta:.4f}"
+            )
     elif mean_sim < float(min_mean_sim):
         failures.append(
             f"CP4: mean B=N vs B=1 char_sim={mean_sim:.4f} < {min_mean_sim:.4f}"
@@ -865,10 +1061,13 @@ def evaluate_asr_readback_gate(
 
     return {
         "name": "checkpoint4_asr_readback",
+        "mode": "sampling" if sampling_gate else "deterministic",
         "passed": len(failures) == 0,
         "thresholds": {
+            "sampling_gate": bool(sampling_gate),
             "min_mean_sim": float(min_mean_sim),
             "min_sample_sim": float(min_sample_sim),
+            "max_median_cer_delta": float(max_median_cer_delta),
             "crosstalk_sim_threshold": float(crosstalk_sim_threshold),
             "crosstalk_margin": float(crosstalk_margin),
         },
@@ -879,6 +1078,8 @@ def evaluate_asr_readback_gate(
         "min_bn_vs_b1_char_sim": round(min_sim, 6),
         "mean_b1_cer": round(float(np.mean(b1_cers)) if b1_cers else 0.0, 6),
         "mean_bn_cer": round(float(np.mean(bn_cers)) if bn_cers else 0.0, 6),
+        "median_b1_capped_cer": round(median_b1_capped_cer, 6),
+        "median_bn_capped_cer": round(median_bn_capped_cer, 6),
         "crosstalk_count": len(crosstalk_events),
         "crosstalk_events": crosstalk_events,
         "failures": failures,
@@ -971,10 +1172,15 @@ def transcribe_wavs_with_whisper(
 def run_upstream_comparison(
     engine: SuccessTTSEngine,
     sample_pairs: Sequence[Tuple[str, SynthesisParams]],
-    b1_results: Dict[str, SynthesisResult],
+    b1_results: Optional[Dict[str, SynthesisResult]] = None,
     limit: int = 4,
 ) -> Dict[str, Any]:
-    """Compare successTTS B=1 greedy output against upstream IndexTTS2.infer on first ``limit`` samples."""
+    """Compare successTTS B=1 greedy output against upstream IndexTTS2.infer on first ``limit`` samples.
+
+    Bypasses ``engine.frontend_adapter`` on the successTTS B=1 comparison calls so both
+    successTTS and upstream ``IndexTTS2.infer`` receive identical raw text with
+    ``do_sample=False, num_beams=1``.
+    """
     import torch  # type: ignore
 
     subset = list(sample_pairs[: max(1, int(limit))])
@@ -982,55 +1188,91 @@ def run_upstream_comparison(
     dur_diffs: List[float] = []
     wav_rmses: List[float] = []
 
+    had_frontend = getattr(engine, "frontend_adapter", None) is not None
+    orig_adapter = getattr(engine, "frontend_adapter", None)
+
     with tempfile.TemporaryDirectory(prefix="successtts_upstream_") as tmpdir:
-        for sid, params in subset:
-            out_wav = Path(tmpdir) / f"{sid}_upstream.wav"
-            if params.seed is not None:
-                torch.manual_seed(int(params.seed))
-                if torch.cuda.is_available():
-                    torch.cuda.manual_seed_all(int(params.seed))
-            infer_kwargs: Dict[str, Any] = {
-                "spk_audio_prompt": params.spk_audio_prompt,
-                "text": params.text,
-                "output_path": str(out_wav),
-                "do_sample": False,
-                "num_beams": 1,
-                "top_p": params.top_p,
-                "top_k": params.top_k,
-                "temperature": params.temperature,
-                "length_penalty": params.length_penalty,
-                "max_mel_tokens": params.max_mel_tokens,
-                "max_text_tokens_per_segment": params.max_text_tokens_per_segment,
-            }
-            if params.emo_audio_prompt is not None:
-                infer_kwargs["emo_audio_prompt"] = params.emo_audio_prompt
-            if params.emo_alpha is not None:
-                infer_kwargs["emo_alpha"] = params.emo_alpha
+        try:
+            if had_frontend:
+                engine.frontend_adapter = None
 
-            engine.model.infer(**infer_kwargs)
-            up_bytes = out_wav.read_bytes()
-            w_up, sr_up = decode_wav_float32(up_bytes)
-            up_dur = w_up.shape[0] / float(max(1, sr_up))
+            for sid, params in subset:
+                raw_params = SynthesisParams(
+                    text=params.text,
+                    spk_audio_prompt=params.spk_audio_prompt,
+                    emo_audio_prompt=params.emo_audio_prompt,
+                    emo_alpha=params.emo_alpha,
+                    cfg_rate=params.cfg_rate,
+                    repetition_penalty=params.repetition_penalty,
+                    num_beams=1,
+                    diffusion_steps=params.diffusion_steps,
+                    seed=params.seed,
+                    do_sample=False,
+                    top_p=params.top_p,
+                    top_k=params.top_k,
+                    temperature=params.temperature,
+                    length_penalty=params.length_penalty,
+                    max_mel_tokens=params.max_mel_tokens,
+                    max_text_tokens_per_segment=params.max_text_tokens_per_segment,
+                    interval_silence_ms=params.interval_silence_ms,
+                )
 
-            b1_res = b1_results[sid]
-            w_b1, _ = decode_wav_float32(b1_res.wav_bytes)
-            dur_diff = abs(float(b1_res.duration) - float(up_dur))
-            n = min(w_b1.shape[0], w_up.shape[0])
-            rmse = float(np.sqrt(np.mean((w_b1[:n] - w_up[:n]) ** 2))) if n > 0 else float("inf")
-            dur_diffs.append(dur_diff)
-            wav_rmses.append(rmse)
-            per_sample.append(
-                {
-                    "sample_id": sid,
-                    "b1_duration_s": round(float(b1_res.duration), 4),
-                    "upstream_duration_s": round(float(up_dur), 4),
-                    "dur_diff_s": round(dur_diff, 4),
-                    "wav_rmse": round(rmse, 6) if np.isfinite(rmse) else None,
+                # Re-run successTTS B=1 with raw text (bypassing frontend_adapter) to remove confound
+                if had_frontend or b1_results is None or sid not in b1_results:
+                    b1_res = engine.synthesize(raw_params)
+                else:
+                    b1_res = b1_results[sid]
+
+                out_wav = Path(tmpdir) / f"{sid}_upstream.wav"
+                if params.seed is not None:
+                    torch.manual_seed(int(params.seed))
+                    if torch.cuda.is_available():
+                        torch.cuda.manual_seed_all(int(params.seed))
+                infer_kwargs: Dict[str, Any] = {
+                    "spk_audio_prompt": params.spk_audio_prompt,
+                    "text": params.text,
+                    "output_path": str(out_wav),
+                    "do_sample": False,
+                    "num_beams": 1,
+                    "top_p": params.top_p,
+                    "top_k": params.top_k,
+                    "temperature": params.temperature,
+                    "length_penalty": params.length_penalty,
+                    "max_mel_tokens": params.max_mel_tokens,
+                    "max_text_tokens_per_segment": params.max_text_tokens_per_segment,
                 }
-            )
+                if params.emo_audio_prompt is not None:
+                    infer_kwargs["emo_audio_prompt"] = params.emo_audio_prompt
+                if params.emo_alpha is not None:
+                    infer_kwargs["emo_alpha"] = params.emo_alpha
+
+                engine.model.infer(**infer_kwargs)
+                up_bytes = out_wav.read_bytes()
+                w_up, sr_up = decode_wav_float32(up_bytes)
+                up_dur = w_up.shape[0] / float(max(1, sr_up))
+
+                w_b1, _ = decode_wav_float32(b1_res.wav_bytes)
+                dur_diff = abs(float(b1_res.duration) - float(up_dur))
+                n = min(w_b1.shape[0], w_up.shape[0])
+                rmse = float(np.sqrt(np.mean((w_b1[:n] - w_up[:n]) ** 2))) if n > 0 else float("inf")
+                dur_diffs.append(dur_diff)
+                wav_rmses.append(rmse)
+                per_sample.append(
+                    {
+                        "sample_id": sid,
+                        "b1_duration_s": round(float(b1_res.duration), 4),
+                        "upstream_duration_s": round(float(up_dur), 4),
+                        "dur_diff_s": round(dur_diff, 4),
+                        "wav_rmse": round(rmse, 6) if np.isfinite(rmse) else None,
+                    }
+                )
+        finally:
+            if had_frontend:
+                engine.frontend_adapter = orig_adapter
 
     return {
         "num_samples": len(per_sample),
+        "frontend_v2_bypassed": bool(had_frontend),
         "max_dur_diff_s": round(float(max(dur_diffs)) if dur_diffs else 0.0, 4),
         "mean_dur_diff_s": round(float(np.mean(dur_diffs)) if dur_diffs else 0.0, 4),
         "mean_wav_rmse": round(float(np.mean(wav_rmses)) if wav_rmses else 0.0, 6),
@@ -1129,6 +1371,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip TTS synthesis and run Checkpoint 4 ASR readback directly on --wavs-dir.",
     )
     parser.add_argument(
+        "--sampling-gate",
+        action="store_true",
+        default=False,
+        help="Use sampling-mode CP4 gate (0 crosstalk & median capped CER B=N <= B=1 + 0.05) instead of deterministic char_sim gate.",
+    )
+    parser.add_argument(
         "--save-wavs-dir",
         default=None,
         help="Optional directory to save synthesized B=1 (b1/) and B=N (b{N}/) WAVs.",
@@ -1192,6 +1440,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "frontend_v2": bool(args.frontend_v2),
         "glossary_path": args.glossary_path if args.frontend_v2 else None,
         "asr_only": bool(args.asr_only),
+        "sampling_gate": bool(args.sampling_gate),
         "checkpoints": {},
     }
 
@@ -1278,15 +1527,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 max_len_ratio=args.max_len_ratio,
                 capture_codes_by_id=b1_codes_by_id,
             )
+            bn_is_padded: Dict[str, bool] = {}
             bn_inj, bn_latents, bn_mels = run_batch_with_capture(
                 engine,
                 injected_pairs,
                 batch_size=bsz,
                 max_len_ratio=args.max_len_ratio,
                 capture_codes_by_id=b1_codes_by_id,
+                is_padded_out=bn_is_padded,
             )
 
-            cp2 = evaluate_checkpoint2_latent(b1_latents, bn_latents)
+            cp2 = evaluate_checkpoint2_latent(
+                b1_latents, bn_latents, is_padded_by_id=bn_is_padded
+            )
             cp3 = evaluate_checkpoint3_cfm_and_wav(b1_mels, bn_mels, b1_inj, bn_inj)
             report["checkpoints"]["checkpoint2"] = cp2
             report["checkpoints"]["checkpoint3"] = cp3
@@ -1319,7 +1572,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             bn_transcripts = transcribe_wavs_with_whisper(
                 bn_wav_paths, asr_model_path=args.asr_model, device=args.device
             )
-            cp4 = evaluate_asr_readback_gate(samples, b1_transcripts, bn_transcripts)
+            cp4 = evaluate_asr_readback_gate(
+                samples,
+                b1_transcripts,
+                bn_transcripts,
+                sampling_gate=bool(args.sampling_gate),
+            )
             report["checkpoints"]["checkpoint4"] = cp4
             all_failures.extend(cp4["failures"])
 
@@ -1343,18 +1601,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif key == "checkpoint2":
             print(
                 f"  [CP2 GPT Latent]     {status} | min_cos_sim={cp['min_cosine_sim']:.6f} "
-                f"| max_abs_diff={cp['max_abs_diff']}"
+                f"| max_rel_l2={cp['max_rel_l2']} | max_abs_diff={cp['max_abs_diff']} "
+                f"| warns={len(cp.get('warnings') or [])}"
             )
         elif key == "checkpoint3":
             print(
                 f"  [CP3 CFM Mel & WAV]  {status} | max_wav_rmse={cp['max_wav_rmse']} "
-                f"| max_dur_diff={cp['max_dur_diff_s']:.6f}s | min_mel_cos={cp['min_mel_cosine_sim']:.6f}"
+                f"| max_dur_diff={cp['max_dur_diff_s']:.6f}s | min_mel_cos={cp['min_mel_cosine_sim']:.6f} "
+                f"| max_mel_rmse={cp.get('max_mel_rmse')} | warns={len(cp.get('warnings') or [])}"
             )
         elif key == "checkpoint4":
             print(
-                f"  [CP4 ASR Readback]   {status} | mean_sim={cp['mean_bn_vs_b1_char_sim']:.4f} "
+                f"  [CP4 ASR Readback]   {status} ({cp.get('mode', 'deterministic')}) "
+                f"| mean_sim={cp['mean_bn_vs_b1_char_sim']:.4f} "
                 f"| min_sim={cp['min_bn_vs_b1_char_sim']:.4f} | crosstalk={cp['crosstalk_count']} "
-                f"| b1_cer={cp['mean_b1_cer']:.4f} | bn_cer={cp['mean_bn_cer']:.4f}"
+                f"| med_cap_cer_b1={cp.get('median_b1_capped_cer', 0.0):.4f} "
+                f"| med_cap_cer_bn={cp.get('median_bn_capped_cer', 0.0):.4f}"
             )
 
     if args.out_json:
