@@ -587,7 +587,7 @@ class TestAsyncPipelineMicroBatching(unittest.TestCase):
 
     def test_profile_and_server_cli_micro_batch_size(self) -> None:
         self.assertEqual(get_profile("pc_16g").micro_batch_size, 4)
-        self.assertEqual(get_profile("colab_l4_pytorch").micro_batch_size, 4)
+        self.assertEqual(get_profile("colab_l4_pytorch").micro_batch_size, 1)
         parser = server_mod.build_arg_parser()
         args = parser.parse_args(["--profile", "pc_16g", "--micro-batch-size", "4"])
         self.assertEqual(args.micro_batch_size, 4)

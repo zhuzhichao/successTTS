@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
@@ -221,6 +222,143 @@ class TestPipelineHealthAndOverload(unittest.TestCase):
                 self.assertGreaterEqual(pipe.batch_executor.oom_count, 1)
                 self.assertGreaterEqual(len(single_calls), 2)
 
+    def test_atomic_v4_batch_429_executes_zero_items_on_overload(self) -> None:
+        gate = threading.Event()
+        entered = threading.Event()
+        executed_ids: List[str] = []
+
+        def tracking_backend(job: DubbingJob, _prep: Dict[str, Any]) -> np.ndarray:
+            executed_ids.append(job.job_id)
+            if job.job_id == "occupant":
+                entered.set()
+                gate.wait(timeout=5)
+            return np.full(1102, 0.1, dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ref_wav = Path(tmpdir) / "ref.wav"
+            ref_wav.write_bytes(b"fake_wav")
+            # Capacity = 3; 1 occupant leaves only 2 slots, so a 3-item /v4/batch must fail atomically!
+            pipe = AsyncDubbingPipeline(
+                profile="pc_16g",
+                max_pending_jobs=3,
+                prefetch_size=4,
+                backend_fn=tracking_backend,
+            )
+            try:
+                app = server_mod.create_app(profile="pc_16g", pipeline=pipe, data_root=tmpdir)
+                v4_ep = _get_route_endpoint(app, "/v4/batch")
+
+                f_occ = pipe.submit(DubbingJob(job_id="occupant", text="占位", spk_audio_prompt=str(ref_wav)))
+                self.assertTrue(entered.wait(timeout=3))
+
+                with self.assertRaises(HTTPException) as ctx:
+                    v4_ep(
+                        server_mod.BatchSynthesisRequest(
+                            items=[
+                                server_mod.BatchItemRequest(job_id="b0", text="一", audio_path=str(ref_wav)),
+                                server_mod.BatchItemRequest(job_id="b1", text="二", audio_path=str(ref_wav)),
+                                server_mod.BatchItemRequest(job_id="b2", text="三", audio_path=str(ref_wav)),
+                            ]
+                        )
+                    )
+                self.assertEqual(ctx.exception.status_code, 429)
+
+                # Release occupant and verify ZERO items from the rejected batch ever executed
+                gate.set()
+                f_occ.result(timeout=5)
+                self.assertEqual(executed_ids, ["occupant"])
+                self.assertEqual(pipe.pending_jobs, 0)
+            finally:
+                gate.set()
+                pipe.shutdown(wait=True)
+
+    def test_oom_does_not_increment_consecutive_gpu_failures_or_flip_health_503(self) -> None:
+        def oom_backend(job: DubbingJob, _prep: Dict[str, Any]) -> np.ndarray:
+            if job.job_id.startswith("oom_"):
+                raise SuccessTTSOOMError("Simulated 8GB handheld VRAM OOM")
+            return np.full(1102, 0.1, dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipe = AsyncDubbingPipeline(
+                profile="handheld_8g",
+                max_consecutive_gpu_failures=2,
+                backend_fn=oom_backend,
+            )
+            try:
+                app = server_mod.create_app(profile="handheld_8g", pipeline=pipe, data_root=tmpdir)
+                health_ep = _get_route_endpoint(app, "/health")
+
+                # Trigger 5 consecutive OOMs (well above max_consecutive_gpu_failures=2)
+                for idx in range(5):
+                    with self.assertRaises(SuccessTTSOOMError):
+                        pipe.submit(
+                            DubbingJob(job_id=f"oom_{idx}", text="长句测试", spk_audio_prompt="r.wav")
+                        ).result(timeout=5)
+
+                self.assertEqual(pipe.oom_events, 5)
+                self.assertEqual(pipe.consecutive_gpu_failures, 0)
+                self.assertTrue(pipe.is_healthy)
+                self.assertIsNone(pipe.unhealthy_reason)
+
+                resp = health_ep()
+                self.assertIsInstance(resp, dict)
+                self.assertEqual(resp["status"], "healthy")
+                self.assertEqual(resp["oom_events"], 5)
+                self.assertEqual(resp["consecutive_gpu_failures"], 0)
+            finally:
+                pipe.shutdown(wait=True)
+
+    def test_gpu_stall_watchdog_flips_unhealthy_with_gpu_stalled(self) -> None:
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def stalled_backend(job: DubbingJob, _prep: Dict[str, Any]) -> np.ndarray:
+            entered.set()
+            gate.wait(timeout=5)
+            return np.full(1102, 0.1, dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipe = AsyncDubbingPipeline(
+                profile="pc_16g",
+                max_gpu_stall_s=0.05,
+                backend_fn=stalled_backend,
+            )
+            try:
+                app = server_mod.create_app(profile="pc_16g", pipeline=pipe, data_root=tmpdir)
+                health_ep = _get_route_endpoint(app, "/health")
+
+                fut = pipe.submit(DubbingJob(job_id="stall_1", text="卡住测试", spk_audio_prompt="r.wav"))
+                self.assertTrue(entered.wait(timeout=3))
+                time.sleep(0.08)
+
+                self.assertFalse(pipe.is_healthy)
+                self.assertEqual(pipe.unhealthy_reason, "gpu_stalled")
+                self.assertIsNotNone(pipe.gpu_inflight_s)
+                self.assertGreater(pipe.gpu_inflight_s or 0.0, 0.05)
+
+                resp_503 = health_ep()
+                self.assertIsInstance(resp_503, JSONResponse)
+                self.assertEqual(resp_503.status_code, 503)
+                body = json.loads(resp_503.body.decode("utf-8"))
+                self.assertEqual(body["status"], "unhealthy")
+                self.assertEqual(body["reason"], "gpu_stalled")
+                self.assertIsNotNone(body["gpu_inflight_s"])
+
+                # Unblock and verify recovery + last_completed_at populated
+                gate.set()
+                fut.result(timeout=5)
+                self.assertTrue(pipe.is_healthy)
+                self.assertIsNone(pipe.unhealthy_reason)
+                self.assertIsNotNone(pipe.last_completed_at)
+                resp_ok = health_ep()
+                self.assertIsInstance(resp_ok, dict)
+                self.assertEqual(resp_ok["status"], "healthy")
+                self.assertIsNotNone(resp_ok["last_completed_at"])
+                self.assertIsNone(resp_ok["gpu_inflight_s"])
+            finally:
+                gate.set()
+                pipe.shutdown(wait=True)
+
 
 class TestServerInputLimitsAndStreamingUpload(unittest.TestCase):
     def test_v3_and_v4_input_limits_return_400(self) -> None:
@@ -278,6 +416,35 @@ class TestServerInputLimitsAndStreamingUpload(unittest.TestCase):
                         )
                     )
                 self.assertEqual(ctx.exception.status_code, 400)
+
+                # Strict parameter bounds across /v2, /v3, /v4 -> HTTP 400
+                for bad_kwargs in (
+                    {"num_beams": 10},
+                    {"num_beams": 0},
+                    {"max_mel_tokens": 9999},
+                    {"max_mel_tokens": 0},
+                    {"cfg_rate": 5.0},
+                    {"cfg_rate": -0.1},
+                ):
+                    with self.assertRaises(HTTPException) as ctx_v2:
+                        v2_ep(server_mod.SynthesisV2Request(text="参数边界", audio_path=str(ref_wav), **bad_kwargs))
+                    self.assertEqual(ctx_v2.exception.status_code, 400)
+
+                    with self.assertRaises(HTTPException) as ctx_v3:
+                        v3_ep(server_mod.SynthesisV3Request(text="参数边界", audio_path=str(ref_wav), **bad_kwargs))
+                    self.assertEqual(ctx_v3.exception.status_code, 400)
+
+                    with self.assertRaises(HTTPException) as ctx_v4:
+                        v4_ep(
+                            server_mod.BatchSynthesisRequest(
+                                items=[
+                                    server_mod.BatchItemRequest(
+                                        text="参数边界", audio_path=str(ref_wav), **bad_kwargs
+                                    )
+                                ]
+                            )
+                        )
+                    self.assertEqual(ctx_v4.exception.status_code, 400)
             finally:
                 pipe.shutdown(wait=True)
 
@@ -296,6 +463,18 @@ class TestServerInputLimitsAndStreamingUpload(unittest.TestCase):
                     max_upload_bytes=max_bytes,
                 )
                 upload_ep = _get_route_endpoint(app, "/v1/upload_audio")
+
+                # 0. Content-Length > max_upload_bytes -> immediate HTTP 413 with 0 bytes read
+                cl_stream = _BoundedChunkStream(total_bytes=10 * 1024 * 1024)
+                cl_upload = UploadFile(file=cl_stream, filename="cl_huge.wav")  # type: ignore[arg-type]
+                with self.assertRaises(HTTPException) as ctx_cl:
+                    upload_ep(
+                        full_path="voice/cl_huge.wav",
+                        audio=cl_upload,
+                        content_length=str(max_bytes + 1),
+                    )
+                self.assertEqual(ctx_cl.exception.status_code, 413)
+                self.assertEqual(cl_stream.bytes_read, 0)
 
                 # 1. Oversized 10 MiB stream must abort early with 413 without reading all 10 MiB
                 oversized_stream = _BoundedChunkStream(total_bytes=10 * 1024 * 1024)
@@ -440,6 +619,14 @@ class TestSecurityPathTraversalAndAuth(unittest.TestCase):
                 self.assertEqual(ctx.exception.status_code, 401)
                 with self.assertRaises(HTTPException) as ctx:
                     v4_ep(v4_req, authorization="Basic top-secret-token")
+                self.assertEqual(ctx.exception.status_code, 401)
+
+                # Non-ASCII Bearer token -> 401 (never 500 TypeError in hmac.compare_digest)
+                with self.assertRaises(HTTPException) as ctx:
+                    v3_ep(v3_req, authorization="Bearer 中文密钥🔑")
+                self.assertEqual(ctx.exception.status_code, 401)
+                with self.assertRaises(HTTPException) as ctx:
+                    v4_ep(v4_req, authorization="Bearer 中文密钥🔑")
                 self.assertEqual(ctx.exception.status_code, 401)
 
                 # Valid Bearer token -> 200

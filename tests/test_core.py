@@ -100,7 +100,7 @@ class TestHardwareProfiles(unittest.TestCase):
         self.assertTrue(p.s2mel_fp16)
         self.assertEqual(p.num_beams, 1)
         self.assertEqual(p.cache_size, 64)
-        self.assertEqual(p.micro_batch_size, 4)
+        self.assertEqual(p.micro_batch_size, 1)
         self.assertEqual(p.prefetch_size, 8)
 
     def test_unknown_profile_raises(self) -> None:

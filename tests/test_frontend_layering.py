@@ -311,6 +311,28 @@ class TestNFKCPluralsAndResidualWarnings(unittest.TestCase):
             self.assertIn("艾姆七", out)
             self.assertEqual(warns, [])
 
+    def test_ellipsis_and_chinese_punctuation_preserved_with_fullwidth_alnum(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vocab_path = _ensure_vocab_path(tmpdir)
+            adapter = V2FrontendAdapter(
+                pinyin_vocab_path=vocab_path,
+                game_glossary_path=GLOSSARY_GTA6_PATH,
+            )
+            out_ell, warns_ell = adapter.normalize_with_warnings("天啊……我的头……")
+            self.assertEqual(out_ell, "天啊……我的头……")
+            self.assertNotIn("......", out_ell)
+            self.assertEqual(warns_ell, [])
+
+            # Mixed Chinese punctuation + full-width alphanumerics
+            out_mix, warns_mix = adapter.normalize_with_warnings("ＦＩＢ来了……快拿着Ｍ７走——别回头！？")
+            self.assertIn("……", out_mix)
+            self.assertNotIn("......", out_mix)
+            self.assertIn("——", out_mix)
+            self.assertIn("！？", out_mix)
+            self.assertIn("AI4 FU5 AI4 BI4", out_mix)
+            self.assertIn("艾姆七", out_mix)
+            self.assertEqual(warns_mix, [])
+
     def test_plural_acronyms_and_case_variants(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             vocab_path = _ensure_vocab_path(tmpdir)

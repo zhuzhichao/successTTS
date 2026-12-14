@@ -92,12 +92,13 @@ HANDHELD_8G_PROFILE = HardwareProfile(
 )
 
 # 注：SuccessTTSEngine 当前仅执行 PyTorch 后端（FP16 + num_beams=1）；
+# Colab L4 FP16 B=4 尚未通过确定性等价门禁，默认保守采用 micro_batch_size=1；
 # 若需 TensorRT 导出与推理，请通过独立脚本 `backends/trt/` 运行。
 COLAB_L4_PYTORCH_PROFILE = HardwareProfile(
     name="colab_l4_pytorch",
     description=(
-        "Colab L4 24GB CUDA (PyTorch FP16 + num_beams=1 + micro-batch B=4; "
-        "TensorRT runs separately via backends/trt/)"
+        "Colab L4 24GB CUDA (PyTorch FP16 + num_beams=1 + conservative micro-batch B=1 "
+        "until L4 FP16 parity gate is verified; TensorRT runs separately via backends/trt/)"
     ),
     backend="pytorch",
     use_fp16=True,
@@ -107,7 +108,7 @@ COLAB_L4_PYTORCH_PROFILE = HardwareProfile(
     cache_size=64,
     recommended_workers=1,
     prefetch_size=8,
-    micro_batch_size=4,
+    micro_batch_size=1,
     max_chars=None,
 )
 

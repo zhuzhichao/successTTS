@@ -6,15 +6,17 @@ import argparse
 import base64
 import hashlib
 import hmac
+import math
 import os
 import re
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import uvicorn
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -34,11 +36,20 @@ DEFAULT_MAX_BATCH_ITEMS = 64
 DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 _UPLOAD_CHUNK_BYTES = 64 * 1024
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+MIN_NUM_BEAMS = 1
+MAX_NUM_BEAMS = 5
+MIN_MAX_MEL_TOKENS = 1
+MAX_MAX_MEL_TOKENS = 2000
+MIN_CFG_RATE = 0.0
+MAX_CFG_RATE = 2.0
 
 
 class SynthesisV2Request(BaseModel):
     text: Optional[str] = None
     audio_path: Optional[str] = None
+    cfg_rate: Optional[float] = None
+    num_beams: Optional[int] = None
+    max_mel_tokens: Optional[int] = None
 
 
 class SynthesisV3Request(BaseModel):
@@ -53,6 +64,7 @@ class SynthesisV3Request(BaseModel):
     cfg_rate: Optional[float] = None
     repetition_penalty: Optional[float] = None
     num_beams: Optional[int] = None
+    max_mel_tokens: Optional[int] = None
 
 
 class BatchItemRequest(BaseModel):
@@ -149,9 +161,9 @@ def _resolve_audio_path(
     if cached.is_file():
         return cached
     direct = Path(audio_key)
-    _validate_path_allowed(direct, allowed_roots, label="audio_path")
-    if direct.is_file():
-        return direct
+    resolved = _validate_path_allowed(direct, allowed_roots, label="audio_path")
+    if resolved.is_file():
+        return resolved
     raise HTTPException(status_code=400, detail=f"reference audio not found or not uploaded: {audio_key}")
 
 
@@ -171,6 +183,7 @@ def create_app(
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
     max_pending_jobs: int = 64,
     max_consecutive_gpu_failures: int = 3,
+    max_gpu_stall_s: float = 300.0,
 ) -> FastAPI:
     """Create a FastAPI application wired to ``SuccessTTSEngine`` and ``AsyncDubbingPipeline``."""
     if max_n < 1:
@@ -227,6 +240,7 @@ def create_app(
             profile=resolved_profile,
             max_pending_jobs=max_pending_jobs,
             max_consecutive_gpu_failures=max_consecutive_gpu_failures,
+            max_gpu_stall_s=max_gpu_stall_s,
         )
         state["owns_pipeline"] = True
 
@@ -247,6 +261,25 @@ def create_app(
     )
     app.state.successtts = state
 
+    @app.middleware("http")
+    async def _upload_content_length_guard(request: Request, call_next):
+        if request.url.path == "/v1/upload_audio":
+            raw_cl = request.headers.get("content-length")
+            if raw_cl is not None:
+                try:
+                    cl_val = int(raw_cl)
+                except ValueError:
+                    return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+                limit = state["max_upload_bytes"]
+                if cl_val > limit:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": f"Uploaded audio exceeds maximum allowed size of {limit} bytes"
+                        },
+                    )
+        return await call_next(request)
+
     def _get_pipeline() -> AsyncDubbingPipeline:
         pipe = state["pipeline"]
         if pipe is None:
@@ -265,8 +298,41 @@ def create_app(
         if not auth_header.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
         provided = auth_header[len("Bearer "):]
-        if not hmac.compare_digest(provided, expected):
+        try:
+            matched = hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+        except (UnicodeEncodeError, TypeError):
+            matched = False
+        if not matched:
             raise HTTPException(status_code=401, detail="Invalid API token")
+
+    def _validate_synthesis_bounds(
+        num_beams: Optional[int],
+        max_mel_tokens: Optional[int],
+        cfg_rate: Optional[float],
+        prefix: str = "",
+    ) -> None:
+        if num_beams is not None and (num_beams < MIN_NUM_BEAMS or num_beams > MAX_NUM_BEAMS):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{prefix}num_beams ({num_beams}) must be between {MIN_NUM_BEAMS} and {MAX_NUM_BEAMS}",
+            )
+        if max_mel_tokens is not None and (
+            max_mel_tokens < MIN_MAX_MEL_TOKENS or max_mel_tokens > MAX_MAX_MEL_TOKENS
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{prefix}max_mel_tokens ({max_mel_tokens}) must be between "
+                    f"{MIN_MAX_MEL_TOKENS} and {MAX_MAX_MEL_TOKENS}"
+                ),
+            )
+        if cfg_rate is not None and (
+            math.isnan(cfg_rate) or math.isinf(cfg_rate) or cfg_rate < MIN_CFG_RATE or cfg_rate > MAX_CFG_RATE
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{prefix}cfg_rate ({cfg_rate}) must be between {MIN_CFG_RATE} and {MAX_CFG_RATE}",
+            )
 
     def _validate_request_text(text: str) -> None:
         if len(text) > state["max_text_chars"]:
@@ -286,6 +352,9 @@ def create_app(
         healthy = pipe.is_healthy if pipe is not None else True
         consecutive_failures = pipe.consecutive_gpu_failures if pipe is not None else 0
         max_failures = pipe.max_consecutive_gpu_failures if pipe is not None else 3
+        oom_events = pipe.oom_events if pipe is not None else 0
+        last_completed_at = pipe.last_completed_at if pipe is not None else None
+        gpu_inflight_s = pipe.gpu_inflight_s if pipe is not None else None
         pending_jobs = pipe.pending_jobs if pipe is not None else 0
         max_pending = pipe.max_pending_jobs if pipe is not None else 64
         payload: Dict[str, Any] = {
@@ -293,6 +362,9 @@ def create_app(
             "gpu_alive": gpu_alive,
             "consecutive_gpu_failures": consecutive_failures,
             "max_consecutive_gpu_failures": max_failures,
+            "oom_events": oom_events,
+            "last_completed_at": last_completed_at,
+            "gpu_inflight_s": gpu_inflight_s,
             "pending_jobs": pending_jobs,
             "max_pending_jobs": max_pending,
             "engine": "successTTS",
@@ -322,12 +394,23 @@ def create_app(
         full_path: str = Form(...),
         audio: UploadFile = File(...),
         authorization: Optional[str] = Header(default=None),
+        content_length: Optional[str] = Header(default=None, alias="Content-Length"),
     ) -> Dict[str, str]:
         _verify_api_token(authorization)
+        limit = state["max_upload_bytes"]
+        if isinstance(content_length, str) and content_length.strip():
+            try:
+                declared_len = int(content_length.strip())
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid Content-Length header") from exc
+            if declared_len > limit:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded audio exceeds maximum allowed size of {limit} bytes",
+                )
         ref_cache_dir.mkdir(parents=True, exist_ok=True)
         destination = cache_path_for_key(ref_cache_dir, full_path)
-        temporary = destination.with_suffix(destination.suffix + ".part")
-        limit = state["max_upload_bytes"]
+        temporary = destination.with_name(f"{destination.name}.{uuid.uuid4().hex}.part")
         chunk_size = min(_UPLOAD_CHUNK_BYTES, limit + 1)
         total_bytes = 0
         try:
@@ -359,11 +442,19 @@ def create_app(
             raise HTTPException(status_code=400, detail="audio_path is required")
 
         _validate_request_text(request.text)
+        _validate_synthesis_bounds(request.num_beams, request.max_mel_tokens, request.cfg_rate)
 
         reference = _resolve_audio_path(ref_cache_dir, request.audio_path, resolved_allowed_roots)
         pipe = _get_pipeline()
         try:
-            out = pipe.submit(DubbingJob(text=request.text, spk_audio_prompt=str(reference))).result()
+            job = DubbingJob(
+                text=request.text,
+                spk_audio_prompt=str(reference),
+                cfg_rate=request.cfg_rate,
+                num_beams=request.num_beams,
+                max_mel_tokens=request.max_mel_tokens if request.max_mel_tokens is not None else 1500,
+            )
+            out = pipe.submit(job).result()
             return Response(content=out.wav_bytes, media_type="audio/wav")
         except PipelineOverloadedError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
@@ -389,6 +480,7 @@ def create_app(
             )
 
         _validate_request_text(request.text)
+        _validate_synthesis_bounds(request.num_beams, request.max_mel_tokens, request.cfg_rate)
 
         reference = _resolve_audio_path(ref_cache_dir, request.audio_path, resolved_allowed_roots)
         emotion_reference = (
@@ -409,6 +501,7 @@ def create_app(
                 cfg_rate=request.cfg_rate,
                 repetition_penalty=request.repetition_penalty,
                 num_beams=request.num_beams,
+                max_mel_tokens=request.max_mel_tokens if request.max_mel_tokens is not None else 1500,
                 seed=request.seed + idx,
                 strict_deterministic=request.strict_deterministic,
             )
@@ -487,12 +580,18 @@ def create_app(
                         f"exceeds max_text_chars ({state['max_text_chars']})"
                     ),
                 )
+            _validate_synthesis_bounds(
+                item.num_beams,
+                item.max_mel_tokens,
+                item.cfg_rate,
+                prefix=f"items[{idx}].",
+            )
 
         started = time.perf_counter()
         pipe = _get_pipeline()
 
         results: List[Optional[Dict[str, Any]]] = [None] * len(request.items)
-        submitted: List[Tuple[int, str, Any]] = []
+        prepared_jobs: List[Tuple[int, str, DubbingJob]] = []
 
         for idx, item in enumerate(request.items):
             job_id = item.job_id or f"batch_{idx}"
@@ -504,8 +603,13 @@ def create_app(
                     if item.emo_audio_path
                     else None
                 )
+                resolved_output_path: Optional[str] = None
                 if item.output_path:
-                    _validate_path_allowed(Path(item.output_path), resolved_allowed_roots, label="output_path")
+                    resolved_output_path = str(
+                        _validate_path_allowed(
+                            Path(item.output_path), resolved_allowed_roots, label="output_path"
+                        )
+                    )
 
                 job = DubbingJob(
                     job_id=job_id,
@@ -519,11 +623,9 @@ def create_app(
                     seed=item.seed,
                     strict_deterministic=item.strict_deterministic,
                     max_mel_tokens=item.max_mel_tokens,
-                    output_path=item.output_path,
+                    output_path=resolved_output_path,
                 )
-                submitted.append((idx, job_id, pipe.submit(job)))
-            except PipelineOverloadedError as exc:
-                raise HTTPException(status_code=429, detail=str(exc)) from exc
+                prepared_jobs.append((idx, job_id, job))
             except HTTPException as exc:
                 results[idx] = {
                     "ok": False,
@@ -540,6 +642,17 @@ def create_app(
                     "error": str(exc),
                     "frontend_warnings": [],
                 }
+
+        submitted: List[Tuple[int, str, Any]] = []
+        if prepared_jobs:
+            try:
+                futures = pipe.submit_batch([job for _, _, job in prepared_jobs])
+            except PipelineOverloadedError as exc:
+                raise HTTPException(status_code=429, detail=str(exc)) from exc
+            submitted = [
+                (idx, job_id, fut)
+                for (idx, job_id, _), fut in zip(prepared_jobs, futures)
+            ]
 
         infer_sha = _infer_v2_sha256()
         batch_warnings: List[str] = []

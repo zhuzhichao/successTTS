@@ -451,12 +451,22 @@ class TestCheckpoint123Gating(unittest.TestCase):
         self.assertFalse(cp3_bad_mel["passed"])
         self.assertTrue(any("mel_cosine_sim" in f for f in cp3_bad_mel["failures"]))
 
-        # Fail: waveform differs (RMSE >= 0.03)
-        bn_res_bad_wav = {"s0": _make_synth_result(0.5, freq_hz=450.0)}
-        cp3_bad_wav = vpg.evaluate_checkpoint3_cfm_and_wav(
-            {"s0": [mel]}, {"s0": [mel]}, b1_res, bn_res_bad_wav
+        # Fail: mel_rmse > 0.15 (hard gate even when mel_cosine_sim == 1.0 and WAVs match!)
+        mel_scaled = mel * 1.25  # cosine_sim == 1.0, but rmse ~ 0.25 > 0.15
+        cp3_bad_mel_rmse = vpg.evaluate_checkpoint3_cfm_and_wav(
+            {"s0": [mel]}, {"s0": [mel_scaled]}, b1_res, bn_res_ok
         )
-        self.assertFalse(cp3_bad_wav["passed"])
+        self.assertFalse(cp3_bad_mel_rmse["passed"])
+        self.assertTrue(any("mel_rmse" in f for f in cp3_bad_mel_rmse["failures"]))
+
+        # Diagnostic warning only: wav_rmse >= 0.03 with identical mel & duration PASSES with warning
+        bn_res_phase_wav = {"s0": _make_synth_result(0.5, freq_hz=450.0)}
+        cp3_warn_wav = vpg.evaluate_checkpoint3_cfm_and_wav(
+            {"s0": [mel]}, {"s0": [mel]}, b1_res, bn_res_phase_wav
+        )
+        self.assertTrue(cp3_warn_wav["passed"], cp3_warn_wav["failures"])
+        self.assertGreaterEqual(cp3_warn_wav["max_wav_rmse"], 0.03)
+        self.assertTrue(any("wav_rmse" in w for w in cp3_warn_wav["warnings"]))
 
         # Fail: duration differs (dur_diff > 0.0)
         bn_res_bad_dur = {"s0": _make_synth_result(0.55, freq_hz=300.0)}

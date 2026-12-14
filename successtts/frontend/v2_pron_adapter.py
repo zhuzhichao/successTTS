@@ -23,7 +23,6 @@ import json
 import logging
 import os
 import re
-import unicodedata
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -84,6 +83,21 @@ _RESIDUAL_ASCII_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]+(?![A-Za-z0-
 _RESIDUAL_UPPER_RE = re.compile(r"[A-Z]{2,}")
 _RESIDUAL_ALNUM_CODE_RE = re.compile(r"[A-Za-z]+\d+|\d+[A-Za-z]+")
 _DEFAULT_COMMON_GLOSSARY_PATH = Path(__file__).resolve().parent / "glossary_common.yaml"
+
+# Targeted full-width ASCII alphanumeric table (０-９, Ａ-Ｚ, ａ-ｚ -> ASCII).
+# Deliberately leaves Chinese/Unicode punctuation (……, —, ！, ？, ，) untouched.
+_FULLWIDTH_ALNUM_TRANS = str.maketrans(
+    {
+        **{cp: cp - 0xFEE0 for cp in range(0xFF10, 0xFF1A)},
+        **{cp: cp - 0xFEE0 for cp in range(0xFF21, 0xFF3B)},
+        **{cp: cp - 0xFEE0 for cp in range(0xFF41, 0xFF5B)},
+    }
+)
+
+
+def _normalize_fullwidth_alnum(text: str) -> str:
+    """将全角 ASCII 字母与数字（０-９、Ａ-Ｚ、ａ-ｚ）归一化为半角，保留中文标点（如 ``……``、``—``、``！``、``？``、``，``）。"""
+    return text.translate(_FULLWIDTH_ALNUM_TRANS)
 
 
 def load_pinyin_vocab(vocab_path: str = DEFAULT_PINYIN_VOCAB_PATH) -> Set[str]:
@@ -745,7 +759,7 @@ class V2FrontendAdapter:
     def normalize_with_warnings(self, text: str) -> Tuple[str, List[str]]:
         """线程安全、无共享状态的 2.0 增强归一化流水线，返回 ``(normalized_text, warnings)``。
 
-        0. ``unicodedata.normalize("NFKC", text)``（全角字母/数字如 ``ＦＩＢ``/``ＧＰＳ`` 归一化）
+        0. ``_normalize_fullwidth_alnum(text)``（仅将全角 ASCII 字母/数字如 ``ＦＩＢ``/``Ｍ７`` 归一化，保留 ``……`` 等中文标点）
         1. ``apply_glossary_safe``（带词边界、大小写敏感、复数缩写、白名单、保护标注）
         2. ``disambiguate_code_vs_pinyin``（解决 ``A1``/``E4`` 与 ``PINYIN_TONE_PATTERN`` 冲突）
         3. 现役 ``TextNormalizer.normalize()``（保留数字/日期/人名/技术术语归一化，同时保护标注）
@@ -756,11 +770,11 @@ class V2FrontendAdapter:
         if not text:
             return "", warnings_list
 
-        nfkc_text = unicodedata.normalize("NFKC", text)
-        lang = self.detect_lang(nfkc_text)
+        alnum_text = _normalize_fullwidth_alnum(text)
+        lang = self.detect_lang(alnum_text)
         verified_outputs: Set[str] = set()
         step1 = apply_glossary_safe(
-            nfkc_text,
+            alnum_text,
             self.glossary,
             lang=lang,
             whitelist=self.whitelist,
