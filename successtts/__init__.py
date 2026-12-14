@@ -43,6 +43,19 @@ from .profiles import (
     HardwareProfile,
     get_profile,
 )
+from .selector import (
+    BestOfNRunner,
+    CandidateMetrics,
+    SelectionResult,
+    SelectorConfig,
+    compute_candidate_metrics,
+    compute_codes_sha256,
+    decode_wav_bytes_float32,
+    evaluate_hard_gates,
+    score_candidate_dsp,
+    select_best_candidate,
+    synthesize_best_of_n,
+)
 
 __version__ = "0.1.0"
 
@@ -85,4 +98,15 @@ __all__ = [
     "compile_pron_annotations",
     "disambiguate_code_vs_pinyin",
     "resolve_glossary_path",
+    "BestOfNRunner",
+    "CandidateMetrics",
+    "SelectionResult",
+    "SelectorConfig",
+    "compute_candidate_metrics",
+    "compute_codes_sha256",
+    "decode_wav_bytes_float32",
+    "evaluate_hard_gates",
+    "score_candidate_dsp",
+    "select_best_candidate",
+    "synthesize_best_of_n",
 ]
