@@ -1,0 +1,75 @@
+# successTTS GTA 6 游戏专属叠加词表（Game Overlay Layer）
+# 说明：
+# - 设计为叠加在 glossary_common.yaml 之上的游戏专属词表（键冲突时覆盖基础层）；
+# - 仅听审确认的条目（FIB/IAA/M7/D10/Snapmatic/SexyyRed/BigSexyy/Bodega/Slop.ai）标记 verified: true。
+
+whitelist: []
+
+terms:
+  # === 听审通过的 GTA 6 核心专名与代号（verified: true）===
+  FIB:
+    reading: AI4 FU5 AI4 BI4
+    verified: true
+    note: 2.0 native 4th-tone pinyin; listening-verified
+  IAA:
+    reading: 艾诶诶
+    verified: true
+    note: listening-verified
+  M7:
+    reading: 艾姆七
+    verified: true
+    note: listening-verified
+  D10:
+    reading: 迪十
+    verified: true
+    note: listening-verified
+  Snapmatic:
+    reading: 斯纳普马蒂克
+    case_sensitive: false
+    verified: true
+    note: listening-verified
+  SexyyRed:
+    reading: 塞克西雷德
+    case_sensitive: false
+    verified: true
+    note: listening-verified
+  BigSexyy:
+    reading: 大塞克西
+    case_sensitive: false
+    verified: true
+    note: listening-verified
+  Bodega:
+    reading: 博德加
+    case_sensitive: false
+    verified: true
+    note: listening-verified
+  Slop.ai:
+    reading: 斯洛普点诶艾
+    case_sensitive: false
+    verified: true
+    note: listening-verified
+
+  # === 未逐条听审的 GTA 6 专属词条（verified: false）===
+  Sexyy Red:
+    reading: 塞克西雷德
+    case_sensitive: false
+    verified: false
+    note: space variant of SexyyRed
+  GTA6:
+    reading: 吉梯诶六
+    verified: false
+  GTA5:
+    reading: 吉梯诶五
+    verified: false
+  GTA:
+    reading: 吉梯诶
+    verified: false
+  LSPD:
+    reading: 艾尔艾斯皮迪
+    verified: false
+  VCPD:
+    reading: 维西皮迪
+    verified: false
+  Y酒店:
+    reading: 歪酒店
+    verified: false

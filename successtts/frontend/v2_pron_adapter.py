@@ -18,10 +18,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+import unicodedata
+from pathlib import Path
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import yaml
 
@@ -72,6 +76,15 @@ _CODE_PINYIN_CONFLICT_RE = re.compile(r"(?<![A-Za-z0-9])([AEO])([1-5])(?![A-Za-z
 _DIGIT_ZH = {"1": "一", "2": "二", "3": "三", "4": "四", "5": "五"}
 _DIGIT_EN = {"1": "one", "2": "two", "3": "three", "4": "four", "5": "five"}
 
+# 残余未覆盖缩写与字母数字代号检测（在术语表与注音编译完成后运行）
+DEFAULT_RESIDUAL_WHITELIST: FrozenSet[str] = frozenset({
+    "BOSS", "OK", "APP", "CPU", "GPU", "GPS", "DNA", "RPG", "ATM", "DJ", "VIP",
+})
+_RESIDUAL_ASCII_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]+(?![A-Za-z0-9])")
+_RESIDUAL_UPPER_RE = re.compile(r"[A-Z]{2,}")
+_RESIDUAL_ALNUM_CODE_RE = re.compile(r"[A-Za-z]+\d+|\d+[A-Za-z]+")
+_DEFAULT_COMMON_GLOSSARY_PATH = Path(__file__).resolve().parent / "glossary_common.yaml"
+
 
 def load_pinyin_vocab(vocab_path: str = DEFAULT_PINYIN_VOCAB_PATH) -> Set[str]:
     """加载 checkpoints/pinyin.vocab（1,728 项），返回大写合法拼音集合。"""
@@ -104,6 +117,92 @@ def load_glossary_yaml(yaml_path: str) -> Tuple[Dict[str, Any], Set[str]]:
         whitelist = set(data.get("whitelist") or [])
         return terms, whitelist
     return dict(data), set()
+
+
+def parse_glossary_entry(
+    term: str,
+    raw_val: Any,
+    lang: str = "zh",
+) -> Dict[str, Any]:
+    """解析单条术语表配置（向后兼容纯字符串与带元数据的字典）。
+
+    支持格式：
+    - 纯字符串：``"AI4 FU5 AI4 BI4"``
+    - 元数据字典：``{"reading": "...", "verified": True/False, "note": "...", "case_sensitive": True/False}``
+    - 双语字典：``{"zh": "...", "en": "...", "case_sensitive": False, "verified": True/False}``
+    """
+    if isinstance(raw_val, Mapping):
+        case_sensitive = bool(raw_val.get("case_sensitive", True))
+        verified = bool(raw_val.get("verified", False))
+        note = str(raw_val.get("note", "") or "")
+        if lang in raw_val and raw_val[lang] is not None:
+            reading = str(raw_val[lang])
+        elif "reading" in raw_val and raw_val["reading"] is not None:
+            reading = str(raw_val["reading"])
+        elif "zh" in raw_val and raw_val["zh"] is not None:
+            reading = str(raw_val["zh"])
+        elif "en" in raw_val and raw_val["en"] is not None:
+            reading = str(raw_val["en"])
+        else:
+            reading = term
+        return {
+            "reading": reading,
+            "verified": verified,
+            "case_sensitive": case_sensitive,
+            "note": note,
+        }
+    return {
+        "reading": str(raw_val),
+        "verified": False,
+        "case_sensitive": True,
+        "note": "",
+    }
+
+
+def _canonicalize_glossary_value(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        return {
+            str(k): _canonicalize_glossary_value(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(val, (list, tuple)):
+        return [_canonicalize_glossary_value(v) for v in val]
+    return val
+
+
+def compute_glossary_sha256(
+    glossary: Mapping[str, Any],
+    whitelist: Optional[Iterable[str]] = None,
+) -> str:
+    """计算合并后生效术语表与白名单的确定性 SHA-256 摘要。"""
+    canonical_terms = {
+        str(k): _canonicalize_glossary_value(v)
+        for k, v in sorted(glossary.items(), key=lambda kv: str(kv[0]))
+    }
+    canonical_whitelist = sorted({str(w) for w in (whitelist or ())})
+    payload = json.dumps(
+        {"terms": canonical_terms, "whitelist": canonical_whitelist},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def load_layered_glossary(
+    paths: Sequence[Union[str, Path]],
+) -> Tuple[Dict[str, Any], Set[str]]:
+    """按顺序加载并合并多层术语表（后加载的游戏叠加层在键冲突时覆盖基础层）。"""
+    merged_terms: Dict[str, Any] = {}
+    merged_whitelist: Set[str] = set()
+    for path in paths:
+        terms, wl = load_glossary_yaml(str(path))
+        for term in terms:
+            if term not in wl:
+                merged_whitelist.discard(term)
+        merged_terms.update(terms)
+        merged_whitelist.update(wl)
+    return merged_terms, merged_whitelist
 
 
 def normalize_pinyin_token(token: str) -> str:
@@ -281,10 +380,17 @@ def _build_safe_term_pattern(term: str, case_sensitive: bool = True) -> re.Patte
     else:
         suffix = ""
 
-    # 全大写缩写强制区分大小写
+    # 全大写缩写强制区分大小写；对不以 S 结尾的纯大写缩写安全支持复数后缀 s（如 NPCs / DJs）
     is_all_upper_ascii = bool(re.fullmatch(r"[A-Z0-9]+", term)) and any(c.isalpha() for c in term)
+    allow_plural_s = (
+        is_all_upper_ascii
+        and len(term) >= 2
+        and term[0].isalpha()
+        and not term.endswith("S")
+    )
+    plural_opt = "s?" if allow_plural_s else ""
     flags = 0 if (case_sensitive or is_all_upper_ascii) else re.IGNORECASE
-    return re.compile(f"{prefix}{escaped}{suffix}", flags)
+    return re.compile(f"{prefix}{escaped}{plural_opt}{suffix}", flags)
 
 
 _PINYIN_TOKEN_SHAPE_RE = re.compile(r"^[A-Za-züÜ]+[1-5]$")
@@ -345,6 +451,9 @@ def apply_glossary_safe(
     lang: str = "zh",
     whitelist: Optional[Iterable[str]] = None,
     pinyin_vocab: Optional[Set[str]] = None,
+    warnings_out: Optional[List[str]] = None,
+    warn_unverified: bool = False,
+    verified_outputs_out: Optional[Set[str]] = None,
 ) -> str:
     """修复词边界与大小写敏感的术语表安全替换函数。
 
@@ -354,6 +463,8 @@ def apply_glossary_safe(
     - 对 ASCII 术语加拉丁词边界 ``(?<![A-Za-z0-9])...(?![A-Za-z0-9])``；
     - 严格区分大小写（禁止对缩写使用 ``re.IGNORECASE``），防止 ``AI/ID/CD/HP/MP`` 误伤
       ``MAIN/VIDEO/SAID/CHIP``；
+    - 安全支持复数全大写缩写（如 ``NPCs``, ``DJs``）；
+    - 支持每条目的 ``verified: true/false`` 与 ``reading``/``note`` 元数据；
     - 已替换片段立即占位保护，避免短术语二次命中长术语的替换结果；
     - 当传入 ``pinyin_vocab`` 时，自动保护替换结果中的合法拼音序列，防止被编号消歧或 WeText 破坏；
     - 绝不输出连字符 ``-``（防止触发 ``front.py:575`` 切段插入 200ms 静音）。
@@ -372,29 +483,102 @@ def apply_glossary_safe(
         if term in wl_set:
             continue
         term_val = glossary[term]
-        case_sensitive = True
-        if isinstance(term_val, dict):
-            case_sensitive = bool(term_val.get("case_sensitive", True))
-            replacement = term_val.get(lang, term_val.get("zh", term_val.get("en", term)))
-        else:
-            replacement = str(term_val)
+        meta = parse_glossary_entry(term, term_val, lang=lang)
+        case_sensitive = meta["case_sensitive"]
+        verified = meta["verified"]
+        replacement = meta["reading"]
 
         if "-" in replacement:
             replacement = _sanitize_no_hyphen_text(replacement)
 
+        raw_replacement = replacement
         if pinyin_vocab is not None:
             replacement = _wrap_glossary_pinyin_spans(replacement, pinyin_vocab)
 
         pattern = _build_safe_term_pattern(term, case_sensitive=case_sensitive)
+        matched = False
 
         def _make_placeholder(_m: re.Match, rep: str = replacement) -> str:
+            nonlocal matched
+            matched = True
             key = f"\x00PRON{len(placeholders)}\x00"
             placeholders[key] = rep
             return key
 
         result = pattern.sub(_make_placeholder, result)
+        if matched:
+            if verified and verified_outputs_out is not None:
+                for tok in _RESIDUAL_ASCII_TOKEN_RE.findall(raw_replacement):
+                    verified_outputs_out.add(tok)
+            if not verified and warn_unverified:
+                msg = (
+                    f"Unverified glossary entry {term!r} -> {raw_replacement!r} was applied; "
+                    f"audit and set verified: true after listening verification."
+                )
+                logger.warning(msg)
+                if warnings_out is not None:
+                    warnings_out.append(msg)
 
     return _restore_annotations(result, placeholders)
+
+
+def detect_residual_warnings(
+    text: str,
+    pinyin_vocab: Set[str],
+    whitelist: Optional[Iterable[str]] = None,
+    verified_outputs: Optional[Iterable[str]] = None,
+    warnings_out: Optional[List[str]] = None,
+) -> List[str]:
+    """在术语表与注音编译完成后，检测残留的未覆盖大写缩写（>=2字母）或字母数字代号。
+
+    自动豁免：
+    - 合法 IndexTTS 2.0 拼音 token（满足 ``[A-Z]+[1-5]`` 且命中 ``pinyin_vocab``）；
+    - 白名单术语（``DEFAULT_RESIDUAL_WHITELIST`` 并集 ``whitelist``，含复数 ``<TERM>s``）；
+    - 已听审通过的术语表输出（``verified_outputs``）。
+    """
+    if not text:
+        return []
+
+    exempt: Set[str] = set(DEFAULT_RESIDUAL_WHITELIST)
+    if whitelist:
+        exempt.update(str(w) for w in whitelist)
+    if verified_outputs:
+        exempt.update(str(v) for v in verified_outputs)
+
+    found_warnings: List[str] = []
+    seen_tokens: Set[str] = set()
+
+    for m in _RESIDUAL_ASCII_TOKEN_RE.finditer(text):
+        tok = m.group(0)
+        if tok in seen_tokens:
+            continue
+
+        # 1. 豁免合法 2.0 拼音 token（如 AI4, FU5, HANG2, QV4）
+        if _PINYIN_TOKEN_SHAPE_RE.match(tok) and tok.isupper() and tok in pinyin_vocab:
+            continue
+
+        # 2. 豁免白名单及已验证术语输出
+        if tok in exempt:
+            continue
+        if len(tok) >= 3 and tok.endswith("s") and tok[:-1] in exempt:
+            continue
+
+        is_alnum_code = bool(_RESIDUAL_ALNUM_CODE_RE.search(tok))
+        is_upper_acronym = bool(_RESIDUAL_UPPER_RE.search(tok))
+        if not (is_alnum_code or is_upper_acronym):
+            continue
+
+        seen_tokens.add(tok)
+        kind = "alphanumeric code" if is_alnum_code else "uppercase acronym"
+        msg = (
+            f"Residual {kind} {tok!r} detected after glossary & annotation compilation; "
+            f"consider adding it to the glossary or whitelist."
+        )
+        found_warnings.append(msg)
+        if warnings_out is not None:
+            warnings_out.append(msg)
+
+    return found_warnings
 
 
 def disambiguate_code_vs_pinyin(text: str, lang: str = "zh") -> str:
@@ -486,9 +670,12 @@ class V2FrontendAdapter:
         normalizer: Any = None,
         sp_model: Any = None,
         pinyin_vocab_path: Optional[str] = DEFAULT_PINYIN_VOCAB_PATH,
-        glossary_path: Optional[str] = None,
+        glossary_path: Optional[Union[str, Path]] = None,
+        glossary_paths: Optional[Sequence[Union[str, Path]]] = None,
+        game_glossary_path: Optional[Union[str, Path]] = None,
         glossary: Optional[Mapping[str, Any]] = None,
         whitelist: Optional[Iterable[str]] = None,
+        warn_unverified: bool = False,
     ) -> None:
         self.normalizer = normalizer
         # 确保不走现役 front.py 里大小写不敏感的 apply_glossary_terms
@@ -499,17 +686,41 @@ class V2FrontendAdapter:
         self.pinyin_vocab_path = resolved_vocab_path
         self.pinyin_vocab = load_pinyin_vocab(resolved_vocab_path)
 
-        self.glossary_path: Optional[str] = str(glossary_path) if glossary_path else None
-        self.glossary: Dict[str, Any] = {}
-        self.whitelist: Set[str] = set(whitelist or ())
+        paths_to_load: List[str] = []
+        if glossary_paths:
+            paths_to_load.extend(str(p) for p in glossary_paths if p)
         if glossary_path:
-            loaded_terms, loaded_wl = load_glossary_yaml(str(glossary_path))
+            paths_to_load.append(str(glossary_path))
+        if game_glossary_path:
+            if not paths_to_load and _DEFAULT_COMMON_GLOSSARY_PATH.is_file():
+                paths_to_load.append(str(_DEFAULT_COMMON_GLOSSARY_PATH))
+            paths_to_load.append(str(game_glossary_path))
+
+        self.glossary_paths: List[str] = paths_to_load
+        self.glossary_path: Optional[str] = paths_to_load[-1] if paths_to_load else None
+        self.glossary: Dict[str, Any] = {}
+        self.whitelist: Set[str] = set()
+        if paths_to_load:
+            loaded_terms, loaded_wl = load_layered_glossary(paths_to_load)
             self.glossary.update(loaded_terms)
             self.whitelist.update(loaded_wl)
         if glossary:
             self.glossary.update(glossary)
+        if whitelist:
+            self.whitelist.update(whitelist)
 
+        self.warn_unverified: bool = bool(warn_unverified)
+        self.glossary_metadata: Dict[str, Dict[str, Any]] = {
+            term: parse_glossary_entry(term, val)
+            for term, val in self.glossary.items()
+        }
+        self.glossary_sha256: str = compute_glossary_sha256(self.glossary, self.whitelist)
         self.last_warnings: List[str] = []
+
+    def is_term_verified(self, term: str) -> bool:
+        """查询术语表条目是否已标记为 ``verified: true``。"""
+        meta = self.glossary_metadata.get(term)
+        return bool(meta and meta.get("verified", False))
 
     def attach_model_components(
         self,
@@ -534,26 +745,40 @@ class V2FrontendAdapter:
     def normalize_with_warnings(self, text: str) -> Tuple[str, List[str]]:
         """线程安全、无共享状态的 2.0 增强归一化流水线，返回 ``(normalized_text, warnings)``。
 
-        1. ``apply_glossary_safe``（带词边界、大小写敏感、白名单、保护标注）
+        0. ``unicodedata.normalize("NFKC", text)``（全角字母/数字如 ``ＦＩＢ``/``ＧＰＳ`` 归一化）
+        1. ``apply_glossary_safe``（带词边界、大小写敏感、复数缩写、白名单、保护标注）
         2. ``disambiguate_code_vs_pinyin``（解决 ``A1``/``E4`` 与 ``PINYIN_TONE_PATTERN`` 冲突）
         3. 现役 ``TextNormalizer.normalize()``（保留数字/日期/人名/技术术语归一化，同时保护标注）
         4. ``compile_pron_annotations``（将 ``<word|reading>`` 编译为 2.0 裸大写拼音或安全文本）
+        5. ``detect_residual_warnings``（检测残留未覆盖大写缩写或字母数字代号，豁免合法拼音与白名单）
         """
         warnings_list: List[str] = []
         if not text:
             return "", warnings_list
 
-        lang = self.detect_lang(text)
+        nfkc_text = unicodedata.normalize("NFKC", text)
+        lang = self.detect_lang(nfkc_text)
+        verified_outputs: Set[str] = set()
         step1 = apply_glossary_safe(
-            text,
+            nfkc_text,
             self.glossary,
             lang=lang,
             whitelist=self.whitelist,
             pinyin_vocab=self.pinyin_vocab,
+            warnings_out=warnings_list,
+            warn_unverified=self.warn_unverified,
+            verified_outputs_out=verified_outputs,
         )
         step2 = disambiguate_code_vs_pinyin(step1, lang=lang)
         step3 = self.normalizer.normalize(step2) if self.normalizer is not None else step2
         step4 = compile_pron_annotations(step3, self.pinyin_vocab, warnings_out=warnings_list)
+        detect_residual_warnings(
+            step4,
+            self.pinyin_vocab,
+            whitelist=self.whitelist,
+            verified_outputs=verified_outputs,
+            warnings_out=warnings_list,
+        )
         return step4, warnings_list
 
     def normalize(self, text: str) -> str:

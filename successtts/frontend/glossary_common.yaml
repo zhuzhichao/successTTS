@@ -1,0 +1,154 @@
+# successTTS 通用游戏本地化基础词表（Common Layer）
+# 说明：
+# - 仅收录跨游戏通用的安全术语、硬件/平台缩写与通用白名单；
+# - 已移除存在跨领域语义冲突的条目（如 KG 在通用语境中表示“千克”，不应映射为“凯吉”）；
+# - 游戏专属词条（如 GTA6 的 FIB/IAA/M7/D10/Y酒店/SexyyRed 等）请通过 game_glossary_path 叠加。
+# - 条目支持向后兼容的纯字符串形式，或带元数据的字典形式：
+#   {reading: "...", verified: true/false, case_sensitive: true/false, note: "..."}
+
+whitelist:
+  - BOSS
+  - OK
+  - APP
+  - CPU
+
+terms:
+  # === 听审通过的通用高频缩写（verified: true）===
+  RPG:
+    reading: 阿皮吉
+    verified: true
+    note: listening-verified
+  GPS:
+    reading: 吉皮艾斯
+    verified: true
+    note: listening-verified
+  DNA:
+    reading: 迪恩诶
+    verified: true
+    note: listening-verified
+  ATM:
+    reading: 诶梯艾姆
+    verified: true
+    note: listening-verified
+  VIP:
+    reading: 维艾皮
+    verified: true
+    note: listening-verified
+  DJ:
+    reading: 迪杰
+    verified: true
+    note: listening-verified
+
+  # === 2.0 原生四声拼音（避免三声“比”尾音上扬）===
+  FBI:
+    reading: AI4 FU5 BI4 AI4
+    verified: false
+    note: 2.0 native 4th-tone pinyin
+  USB:
+    reading: YOU1 AI4 SI1 BI4
+    verified: false
+    note: 2.0 native 4th-tone pinyin
+
+  # === 通用游戏与动作/射击缩写 ===
+  NPC:
+    reading: 恩皮西
+    verified: false
+  DLC:
+    reading: 迪艾尔西
+    verified: false
+  FPS:
+    reading: 艾夫皮艾斯
+    verified: false
+  PVP:
+    reading: 皮维皮
+    verified: false
+  PVE:
+    reading: 皮维伊
+    verified: false
+  HUD:
+    reading: 诶奇优迪
+    verified: false
+  BGM:
+    reading: 比吉艾姆
+    verified: false
+  MVP:
+    reading: 艾姆维皮
+    verified: false
+  AI:
+    reading: 诶艾
+    verified: false
+  UI:
+    reading: 优艾
+    verified: false
+  HP:
+    reading: 诶奇皮
+    verified: false
+  MP:
+    reading: 艾姆皮
+    verified: false
+  CD:
+    reading: 西迪
+    verified: false
+  ID:
+    reading: 艾迪
+    verified: false
+  XP:
+    reading: 艾克斯皮
+    verified: false
+  KO:
+    reading: 凯欧
+    verified: false
+
+  # === 通用日常/行业缩写 ===
+  SUV:
+    reading: 艾斯优维
+    verified: false
+  CEO:
+    reading: 西伊欧
+    verified: false
+  USA:
+    reading: 优艾斯诶
+    verified: false
+  TV:
+    reading: 梯维
+    verified: false
+
+  # === 硬件/平台/科技缩写 ===
+  GPU:
+    reading: 吉皮优
+    verified: false
+  SSD:
+    reading: 艾斯艾斯迪
+    verified: false
+  PC:
+    reading: 皮西
+    verified: false
+  VR:
+    reading: 维阿
+    verified: false
+  PS5:
+    reading: 皮艾斯五
+    verified: false
+
+  # === 通用字母数字混合与特殊符号 ===
+  "C++":
+    reading: 西加加
+    verified: false
+  "C#":
+    reading: 西夏普
+    verified: false
+  M4A1:
+    reading: 艾姆四诶一
+    verified: false
+  AK47:
+    reading: 诶凯四十七
+    verified: false
+  MP5:
+    reading: 艾姆皮五
+    verified: false
+  T恤:
+    reading: 梯恤
+    verified: false
+  3A:
+    reading: 三诶
+    verified: false
