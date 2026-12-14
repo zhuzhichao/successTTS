@@ -1300,9 +1300,11 @@ class SuccessTTSEngine:
         utt_seg_hit_max: List[List[bool]] = []
         utt_seg_code_sha256: List[List[str]] = []
         utt_seg_exported_codes: List[List[List[int]]] = []
+        utt_seg_batches: List[List[Dict[str, Any]]] = []
         utt_frontend_warnings: List[List[str]] = []
         utt_batch_meta: List[Dict[str, Any]] = [
-            {"batch_size": 1, "batch_index": 0, "batch_seed": None} for _ in range(num_utts)
+            {"batch_size": 1, "batch_index": 0, "batch_seed": None, "batch_member_indices": [idx]}
+            for idx in range(num_utts)
         ]
         seg_items: List[Dict[str, Any]] = []
 
@@ -1369,6 +1371,7 @@ class SuccessTTSEngine:
             utt_seg_hit_max.append([False] * len(segments))
             utt_seg_code_sha256.append([""] * len(segments))
             utt_seg_exported_codes.append([[] for _ in range(len(segments))])
+            utt_seg_batches.append([{} for _ in range(len(segments))])
 
             compat_key = (
                 num_beams,
@@ -1528,6 +1531,7 @@ class SuccessTTSEngine:
                         )
                 gpt_gen_time += time.perf_counter() - m0
 
+                sub_batch_members = [int(it["utt_idx"]) for it in group]
                 for i, item in enumerate(group):
                     u_idx = int(item["utt_idx"])
                     s_idx = int(item["seg_idx"])
@@ -1539,12 +1543,15 @@ class SuccessTTSEngine:
                     utt_seg_code_sha256[u_idx][s_idx] = _compute_code_sha256(valid_codes_i)
                     if item["export_codes"]:
                         utt_seg_exported_codes[u_idx][s_idx] = valid_codes_i
+                    seg_batch_meta = {
+                        "batch_size": int(bsz),
+                        "batch_index": int(i),
+                        "batch_seed": batch_seed,
+                        "batch_member_indices": list(sub_batch_members),
+                    }
+                    utt_seg_batches[u_idx][s_idx] = seg_batch_meta
                     if s_idx == 0:
-                        utt_batch_meta[u_idx] = {
-                            "batch_size": int(bsz),
-                            "batch_index": int(i),
-                            "batch_seed": batch_seed,
-                        }
+                        utt_batch_meta[u_idx] = dict(seg_batch_meta)
                     if hit_max_i:
                         logger.warning(
                             "Utterance %d segment %d hit max_mel_tokens=%d (code_len=%d, stop_mel_token not emitted).",
@@ -1696,6 +1703,8 @@ class SuccessTTSEngine:
                     "batch_size": int(meta["batch_size"]),
                     "batch_index": int(meta["batch_index"]),
                     "batch_seed": meta["batch_seed"],
+                    "batch_member_indices": list(meta.get("batch_member_indices", [utt_idx])),
+                    "segment_batches": [dict(sb) for sb in utt_seg_batches[utt_idx]],
                     "strict_deterministic": False,
                     "reproducibility_level": repro_level,
                     "code_len": int(sum(utt_seg_code_lens[utt_idx])),
