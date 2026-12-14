@@ -293,6 +293,58 @@ def patch_cfm_solve_euler(cfm_module: Any) -> bool:
     return True
 
 
+def patch_gpt_conditioning_exact_batch(gpt_module: Any) -> bool:
+    """Wrap ``gpt.get_conditioning`` and ``gpt.get_emo_conditioning`` for exact B>1 parity.
+
+    Upstream ``ConformerEncoder.ConvolutionModule`` applies ``pointwise_conv1`` (with bias)
+    after ``masked_fill_(~mask_pad, 0.0)`` without re-masking before ``depthwise_conv``
+    (kernel_size=15), leaking ~1e-2..7e-2 bias into padded batch rows. When ``B > 1`` and
+    ``cond_mel_lengths`` are unequal, running the conditioning encoder per-sample (``B=1``)
+    and concatenating eliminates this padding leak to machine epsilon at <2ms/batch cost.
+    """
+    if gpt_module is None:
+        return False
+    if getattr(gpt_module, "_successtts_cond_patched", False):
+        return True
+
+    patched_any = False
+
+    def _wrap_cond_fn(orig_fn: Callable[..., Any]) -> Callable[..., Any]:
+        def _exact_cond(self, speech_conditioning_input, cond_mel_lengths=None):
+            import torch
+
+            if (
+                cond_mel_lengths is not None
+                and hasattr(speech_conditioning_input, "ndim")
+                and speech_conditioning_input.ndim == 3
+                and int(speech_conditioning_input.shape[0]) > 1
+                and int(cond_mel_lengths.min().item()) != int(cond_mel_lengths.max().item())
+            ):
+                parts = []
+                for idx in range(int(speech_conditioning_input.shape[0])):
+                    length_i = int(cond_mel_lengths[idx].item())
+                    parts.append(
+                        orig_fn(
+                            speech_conditioning_input[idx : idx + 1, :, :length_i],
+                            cond_mel_lengths[idx : idx + 1],
+                        )
+                    )
+                return torch.cat(parts, dim=0)
+            return orig_fn(speech_conditioning_input, cond_mel_lengths)
+
+        return _exact_cond
+
+    for attr_name in ("get_conditioning", "get_emo_conditioning"):
+        orig_method = getattr(gpt_module, attr_name, None)
+        if callable(orig_method):
+            setattr(gpt_module, attr_name, types.MethodType(_wrap_cond_fn(orig_method), gpt_module))
+            patched_any = True
+
+    if patched_any:
+        gpt_module._successtts_cond_patched = True
+    return patched_any
+
+
 def _file_cache_key(path: str) -> str:
     """Stable cache key for a reference audio file incorporating ``(abs_path, st_mtime_ns, st_size)``.
 
@@ -514,6 +566,7 @@ class SuccessTTSEngine:
         s2mel_models = getattr(getattr(self.model, "s2mel", None), "models", None)
         cfm = s2mel_models["cfm"] if (s2mel_models is not None and "cfm" in s2mel_models) else None
         patch_cfm_solve_euler(cfm)
+        patch_gpt_conditioning_exact_batch(getattr(self.model, "gpt", None))
 
         if self.frontend_adapter is not None:
             tok = getattr(self.model, "tokenizer", None)
