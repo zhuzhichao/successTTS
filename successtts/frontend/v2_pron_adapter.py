@@ -485,7 +485,7 @@ class V2FrontendAdapter:
         self,
         normalizer: Any = None,
         sp_model: Any = None,
-        pinyin_vocab_path: str = DEFAULT_PINYIN_VOCAB_PATH,
+        pinyin_vocab_path: Optional[str] = DEFAULT_PINYIN_VOCAB_PATH,
         glossary_path: Optional[str] = None,
         glossary: Optional[Mapping[str, Any]] = None,
         whitelist: Optional[Iterable[str]] = None,
@@ -495,8 +495,9 @@ class V2FrontendAdapter:
         if self.normalizer is not None and hasattr(self.normalizer, "enable_glossary"):
             self.normalizer.enable_glossary = False
         self.sp_model = sp_model
-        self.pinyin_vocab_path = str(pinyin_vocab_path)
-        self.pinyin_vocab = load_pinyin_vocab(pinyin_vocab_path)
+        resolved_vocab_path = str(pinyin_vocab_path) if pinyin_vocab_path else DEFAULT_PINYIN_VOCAB_PATH
+        self.pinyin_vocab_path = resolved_vocab_path
+        self.pinyin_vocab = load_pinyin_vocab(resolved_vocab_path)
 
         self.glossary_path: Optional[str] = str(glossary_path) if glossary_path else None
         self.glossary: Dict[str, Any] = {}

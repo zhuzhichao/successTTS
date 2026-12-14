@@ -28,7 +28,9 @@ from successtts import (
     DEFAULT_SAMPLING_RATE,
     AsyncDubbingPipeline,
     DubbingJob,
+    DubbingOutput,
     SuccessTTSEngine,
+    SuccessTTSOOMError,
     SynthesisParams,
     V2FrontendAdapter,
     extract_code_lengths,
@@ -123,6 +125,10 @@ def _build_configurable_mock_engine(
             call_log["merge_emovec"].append(bsz)
             return torch.ones((bsz, 16), device=spk_cond.device)
 
+        def get_conditioning(self, speech_conditioning_input, cond_mel_lengths=None):
+            bsz = int(speech_conditioning_input.shape[0])
+            return torch.ones((bsz, 4, 16), device=speech_conditioning_input.device)
+
         def inference_speech(self, spk_cond, text_tokens, emo_cond, cond_lengths, emo_cond_lengths, emo_vec, **kw):
             bsz = int(text_tokens.shape[0])
             call_log["inference_speech"].append(bsz)
@@ -164,9 +170,10 @@ def _build_configurable_mock_engine(
     class MockQuantizer:
         def vq2emb(self, codes_3d):
             # Mirror real ResidualVQ.vq2emb layout: [num_quantizers=1, B, T]
+            # Output strictly depends on each row's input codes to catch Batch[0] broadcast bugs.
             num_q, bsz, t_len = codes_3d.shape
             assert num_q == 1, f"Expected [1, B, T], got {tuple(codes_3d.shape)}"
-            return torch.ones((bsz, 16, t_len), device=codes_3d.device)
+            return codes_3d[0].unsqueeze(1).float().expand(bsz, 16, t_len).clone()
 
     class MockSemanticCodec:
         quantizer = MockQuantizer()
@@ -210,16 +217,17 @@ def _build_configurable_mock_engine(
 class TestP01SegmentLevelBatchCap(unittest.TestCase):
     def test_multi_segment_utterances_strictly_capped_to_micro_batch_size(self) -> None:
         # 3 long utterances each splitting into 3 segments -> 9 segments total.
-        # With pc_16g default micro_batch_size=2, every GPU forward must have B <= 2!
+        # pc_16g defaults conservatively to micro_batch_size=1; when explicitly given max_batch_size=2,
+        # every GPU forward must be strictly capped to B <= 2!
         engine, call_log = _build_configurable_mock_engine(profile_name="pc_16g", max_tokens_per_seg=4)
-        self.assertEqual(engine.profile.micro_batch_size, 2)
+        self.assertEqual(engine.profile.micro_batch_size, 1)
 
         batch_params = [
             SynthesisParams(text="一二三四五六七八九十甲乙", spk_audio_prompt="/tmp/p0_mock_spk_0.wav", seed=10, diffusion_steps=2),
             SynthesisParams(text="子丑寅卯辰巳午未申酉戌亥", spk_audio_prompt="/tmp/p0_mock_spk_1.wav", seed=20, diffusion_steps=2),
             SynthesisParams(text="甲乙丙丁戊己庚辛壬癸天地", spk_audio_prompt="/tmp/p0_mock_spk_2.wav", seed=30, diffusion_steps=2),
         ]
-        results = engine.synthesize_batch(batch_params)
+        results = engine.synthesize_batch(batch_params, max_batch_size=2)
         self.assertEqual(len(results), 3)
         self.assertEqual(call_log["inference_speech"], [2, 2, 2, 2, 1])
         self.assertTrue(all(bsz <= 2 for bsz in call_log["inference_speech"]))
@@ -412,7 +420,7 @@ class TestP06ProfileDefaultsAndV3EmoAlpha(unittest.TestCase):
         field_names = {f.name for f in fields(p)}
         self.assertNotIn("max_batch_size", field_names)
         self.assertNotIn("lowvram_offload", field_names)
-        self.assertEqual(p.micro_batch_size, 2)
+        self.assertEqual(p.micro_batch_size, 1)
 
         # /v3/synthesize request without emo_alpha must leave emo_alpha=None on DubbingJob
         observed_emo_alphas: List[Optional[float]] = []
@@ -581,11 +589,212 @@ class TestP08BenchGreedyParityMode(unittest.TestCase):
             self.assertEqual(rc, 0)
             report = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertTrue(report["greedy_parity"])
+            self.assertTrue(report["gate_passed"])
+            self.assertEqual(report["gate_failures"], [])
             b4 = [r for r in report["results"] if r["micro_batch_size"] == 4][0]
+            self.assertEqual(b4["parity_vs_b1"]["code_exact_match_rate"], 1.0)
+            self.assertEqual(b4["parity_vs_b1"]["code_exact_match_pct"], 100.0)
+            self.assertIsNone(b4["parity_vs_b1"]["first_diverge_step"])
             top5 = b4["parity_vs_b1"]["top5_duration_diff_samples"]
             self.assertEqual(len(top5), 5)
             self.assertIn("sample_id", top5[0])
             self.assertEqual(top5[0]["abs_diff_s"], 0.0)
+
+    def test_bench_fail_on_mismatch_returns_nonzero_on_code_divergence(self) -> None:
+        import importlib.util
+
+        bench_path = REPO_ROOT / "bench" / "bench_microbatch.py"
+        spec = importlib.util.spec_from_file_location("bench_microbatch_gate", bench_path)
+        assert spec is not None and spec.loader is not None
+        bench_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench_mod)
+
+        # Build baseline vs diverged candidate results and verify gate catches mismatch & empty output
+        mock = bench_mod.DryRunMockEngine(base_step_ms=0.1)
+        base_p = SynthesisParams(text="测试文本一", spk_audio_prompt="ref.wav", seed=1, export_codes=True)
+        base_res = mock._synth_one(base_p, batch_size=1)
+        cand_res = mock._synth_one(
+            SynthesisParams(
+                text="测试文本一",
+                spk_audio_prompt="ref.wav",
+                seed=1,
+                injected_codes=[[999, 998, 997, 996, 995]],
+                export_codes=True,
+            ),
+            batch_size=4,
+        )
+        parity = bench_mod.compare_against_baseline({"s0": base_res}, {"s0": cand_res})
+        self.assertEqual(parity["code_exact_match_rate"], 0.0)
+        self.assertEqual(parity["first_diverge_step"], 0)
+
+        failures = bench_mod.evaluate_parity_gate(
+            summaries=[{"micro_batch_size": 4, "parity_vs_b1": parity}],
+            results_by_bsz={1: {"s0": base_res}, 4: {"s0": cand_res}},
+            min_code_match_rate=0.95,
+        )
+        self.assertTrue(any("code_exact_match_rate" in f for f in failures))
+
+
+class TestFinalP0GateAdditions(unittest.TestCase):
+    def test_oom_error_wrapping_single_and_batch(self) -> None:
+        engine, _ = _build_configurable_mock_engine(profile_name="handheld_8g")
+
+        def _oom_infer(*args, **kwargs):
+            raise RuntimeError("HIP out of memory. Tried to allocate 2.00 GiB")
+
+        engine.model.gpt.inference_speech = _oom_infer  # type: ignore[method-assign]
+
+        with self.assertRaises(SuccessTTSOOMError):
+            engine.synthesize(
+                SynthesisParams(text="长句显存测试", spk_audio_prompt="/tmp/p0_mock_spk_0.wav", diffusion_steps=2)
+            )
+
+        with self.assertRaises(SuccessTTSOOMError):
+            engine.synthesize_batch(
+                [
+                    SynthesisParams(text="批量一", spk_audio_prompt="/tmp/p0_mock_spk_0.wav", diffusion_steps=2),
+                    SynthesisParams(text="批量二", spk_audio_prompt="/tmp/p0_mock_spk_1.wav", diffusion_steps=2),
+                ],
+                max_batch_size=2,
+            )
+
+    def test_export_codes_injected_codes_and_reproducibility_level(self) -> None:
+        engine, call_log = _build_configurable_mock_engine(profile_name="pc_16g")
+
+        # 1. Single synthesis with export_codes=True
+        res_b1 = engine.synthesize(
+            SynthesisParams(
+                text="导出测试",
+                spk_audio_prompt="/tmp/p0_mock_spk_0.wav",
+                seed=42,
+                diffusion_steps=2,
+                export_codes=True,
+            )
+        )
+        ev1 = res_b1.save_evidence
+        self.assertEqual(ev1["reproducibility_level"], "strict_single")
+        self.assertTrue(len(ev1["code_sha256"]) == 64)
+        self.assertEqual(len(ev1["segment_code_sha256"]), 1)
+        self.assertIn("exported_codes", ev1)
+        self.assertFalse(ev1["used_injected_codes"])
+        exported = ev1["exported_codes"]
+
+        # 2. Single synthesis with injected_codes skips GPT inference_speech completely
+        call_log["inference_speech"].clear()
+        res_inj = engine.synthesize(
+            SynthesisParams(
+                text="导出测试",
+                spk_audio_prompt="/tmp/p0_mock_spk_0.wav",
+                seed=42,
+                diffusion_steps=2,
+                injected_codes=exported,
+                export_codes=True,
+            )
+        )
+        self.assertEqual(call_log["inference_speech"], [])
+        self.assertTrue(res_inj.save_evidence["used_injected_codes"])
+        self.assertEqual(res_inj.save_evidence["code_sha256"], ev1["code_sha256"])
+        self.assertEqual(res_inj.save_evidence["exported_codes"], exported)
+
+        # 3. Batched synthesis (B=2) marks reproducibility_level="batch_best_effort" and supports injected_codes
+        call_log["inference_speech"].clear()
+        res_batch = engine.synthesize_batch(
+            [
+                SynthesisParams(
+                    text="批量注入一",
+                    spk_audio_prompt="/tmp/p0_mock_spk_0.wav",
+                    seed=1,
+                    diffusion_steps=2,
+                    injected_codes=[[11, 12, 13, 14]],
+                    export_codes=True,
+                ),
+                SynthesisParams(
+                    text="批量注入二",
+                    spk_audio_prompt="/tmp/p0_mock_spk_1.wav",
+                    seed=2,
+                    diffusion_steps=2,
+                    injected_codes=[[21, 22, 23]],
+                    export_codes=True,
+                ),
+            ],
+            max_batch_size=2,
+        )
+        self.assertEqual(call_log["inference_speech"], [])
+        self.assertEqual(res_batch[0].save_evidence["reproducibility_level"], "batch_best_effort")
+        self.assertEqual(res_batch[1].save_evidence["reproducibility_level"], "batch_best_effort")
+        self.assertEqual(res_batch[0].save_evidence["exported_codes"], [[11, 12, 13, 14]])
+        self.assertEqual(res_batch[1].save_evidence["exported_codes"], [[21, 22, 23]])
+
+    def test_dubbing_job_max_mel_tokens_and_run_batch_return_exceptions(self) -> None:
+        job = DubbingJob(job_id="m1", text="测试", spk_audio_prompt="ref.wav", max_mel_tokens=600)
+        self.assertEqual(job.to_synthesis_params().max_mel_tokens, 600)
+
+        item_req = server_mod.BatchItemRequest(
+            job_id="b1", text="测试", audio_path="ref.wav", max_mel_tokens=777
+        )
+        self.assertEqual(item_req.max_mel_tokens, 777)
+
+        def flaky_backend(j: DubbingJob, _prep: Dict[str, Any]):
+            if j.job_id == "fail_mid":
+                raise SuccessTTSOOMError("simulated OOM on middle item")
+            return np.full(1102, 0.2, dtype=np.float32)
+
+        with AsyncDubbingPipeline(profile="pc_16g", backend_fn=flaky_backend) as pipe:
+            jobs = [
+                DubbingJob(job_id="ok_1", text="第一句", spk_audio_prompt="r.wav"),
+                DubbingJob(job_id="fail_mid", text="第二句", spk_audio_prompt="r.wav"),
+                DubbingJob(job_id="ok_2", text="第三句", spk_audio_prompt="r.wav"),
+            ]
+            outcomes = pipe.run_batch(jobs, return_exceptions=True)
+            self.assertEqual(len(outcomes), 3)
+            self.assertIsInstance(outcomes[0], DubbingOutput)
+            self.assertIsInstance(outcomes[1], SuccessTTSOOMError)
+            self.assertIsInstance(outcomes[2], DubbingOutput)
+            assert isinstance(outcomes[0], DubbingOutput) and isinstance(outcomes[2], DubbingOutput)
+            self.assertEqual(outcomes[0].job_id, "ok_1")
+            self.assertEqual(outcomes[2].job_id, "ok_2")
+
+    def test_pinyin_vocab_auto_resolution_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            model_dir = root / "model_dir"
+            repo_dir = root / "indextts_repo"
+            (model_dir).mkdir(parents=True)
+            (repo_dir / "checkpoints").mkdir(parents=True)
+            repo_vocab = repo_dir / "checkpoints" / "pinyin.vocab"
+            repo_vocab.write_text("HANG2\n", encoding="utf-8")
+
+            # Case 1: not in model_dir, falls back to indextts_repo_dir/checkpoints/pinyin.vocab
+            eng1 = SuccessTTSEngine(
+                profile="pc_16g",
+                model_dir=model_dir,
+                indextts_repo_dir=repo_dir,
+                lazy_load=True,
+                frontend_v2=True,
+            )
+            self.assertEqual(eng1.pinyin_vocab_path, repo_vocab)
+
+            # Case 2: exists in model_dir -> prefers model_dir/pinyin.vocab
+            model_vocab = model_dir / "pinyin.vocab"
+            model_vocab.write_text("HANG2\nQV4\n", encoding="utf-8")
+            eng2 = SuccessTTSEngine(
+                profile="pc_16g",
+                model_dir=model_dir,
+                indextts_repo_dir=repo_dir,
+                lazy_load=True,
+                frontend_v2=True,
+            )
+            self.assertEqual(eng2.pinyin_vocab_path, model_vocab)
+
+            # Case 3: neither exists -> engine.pinyin_vocab_path is None (falls back to DEFAULT_PINYIN_VOCAB_PATH)
+            eng3 = SuccessTTSEngine(
+                profile="pc_16g",
+                model_dir=root / "empty_model",
+                indextts_repo_dir=root / "empty_repo",
+                lazy_load=True,
+                frontend_v2=False,
+            )
+            self.assertIsNone(eng3.pinyin_vocab_path)
 
 
 if __name__ == "__main__":

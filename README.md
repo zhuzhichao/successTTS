@@ -29,22 +29,29 @@
 
 | 档位名称 | 目标硬件 | 后端 | `use_fp16` | `s2mel_fp16` | `use_qwen_emo` | `num_beams` | `cache_size` | `recommended_workers` | `prefetch_size` | `micro_batch_size` | `max_chars` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`pc_16g`** | RX 6800 XT 16GB (ROCm) | `pytorch` | `False` (FP32) | `False` | `False` | `1` | `64` | `1` | `8` | `2` (可 `--micro-batch-size 4`) | 无限制 (`None`) |
-| **`handheld_8g`** | RX 7600M XT 8GB (掌机显卡坞) | `pytorch` | `True` (~6.1GB 常驻) | `True` | `False` | `1` | `16` | `1` | `2` | `1` | **`25`** |
+| **`pc_16g`** | RX 6800 XT 16GB (ROCm) | `pytorch` | `False` (FP32) | `False` | `False` | `1` | `64` | `1` | `8` | `1` (可 `--micro-batch-size 4` 显式压测) | 无限制 (`None`) |
+| **`handheld_8g`** | RX 7600M XT 8GB (掌机显卡坞) | `pytorch` | `True` (~6.1GB 常驻) | `True` | `False` | `1` | `16` | `1` | `2` | `1` | 无限制 (`None`) |
 | **`colab_l4_pytorch`** | Colab L4 24GB (CUDA) | `pytorch` | `True` | `True` | `False` | `1` | `64` | `1` | `8` | `4` | 无限制 (`None`) |
 
 > **选型说明**
-> - `pc_16g`：RDNA2 在 `B=1` 场景下开启 FP16 反而触发算子减速，故默认保持全 FP32 并配合 `num_beams=1` 与 64 槽 LRU 缓存。默认保守开启 `micro_batch_size=2`（实测 `930.9 句/h @ 8.13GB`），待 240 句长稳与贪心等价实测全部验收通过后再默认切 `4`；当前可通过 `--micro-batch-size 4` 显式开启（实测 `1,119.0 句/h @ 9.34GB`）。
-> - `handheld_8g`：针对 8GB 显存显卡坞全链路启用 FP16（峰值约 6.1GB 常驻），同时强制单句 `max_chars=25` 阈值校验以防止长句 KV-Cache / CFM 显存溢出。
+> - `pc_16g`：RDNA2 在 `B=1` 场景下开启 FP16 反而触发算子减速，故默认保持全 FP32 并配合 `num_beams=1` 与 64 槽 LRU 缓存。因 `vq2emb` 广播串音修复前的旧 `B>1` 内容证据已作废，当前默认保守设为 `micro_batch_size=1`（实测稳定基线 `715.3 句/h @ 7.54GB`），待修复后重跑 `B=1/2/4` 等价闸门与 240 句长稳全量回读通过后再默认切 `4`；当前可通过 `--micro-batch-size 4`（或 `2`）显式压测。
+> - `handheld_8g`：针对 8GB 显存显卡坞全链路启用 FP16（峰值约 6.1GB 常驻）。取消 25 字硬切限制（`max_chars=None`），改由平台调度优先派发短句；若长句触发显存不足，引擎抛出专门异常 `SuccessTTSOOMError`，供调度平台自动退回 PC 节点重跑。
 > - `colab_l4_pytorch`：面向云端 L4 24GB CUDA，当前 `SuccessTTSEngine` 统一走 PyTorch FP16 + `num_beams=1` + `micro_batch_size=4`；如需 TensorRT 导出与独立推理，请通过 `backends/trt/` 独立脚本运行。
+
+### 运行模式与并发安全说明
+
+- **高吞吐批量模式 vs 精确重做模式**：
+  - **高吞吐批量模式（`B>1`）**：通过 `--micro-batch-size 2/4` 或 `AsyncDubbingPipeline(micro_batch_size=4)` 启用，面向大批量配音初稿生成。受异构长度 batching 与并行调度影响，采样路径在 `save_evidence["reproducibility_level"]` 中标记为 `"batch_best_effort"`。
+  - **精确重做模式（`strict_deterministic=True` / `B=1`）**：面向审校返修、单句复现与等价排查。在 `SynthesisParams` / `DubbingJob` / `/v3/synthesize` / `/v4/batch` 中设置 `strict_deterministic=True`（或使用默认 `B=1` 固定 `seed`），引擎强制走单句隔离路径，并在 `save_evidence["reproducibility_level"]` 中标记为 `"strict_single"`；同时支持 `export_codes=True` 导出离散语音码与 `injected_codes` 注入码做逐阶段定位。
+- **线程安全约定**：`SuccessTTSEngine` 实例为**单线程持有（非线程安全）**，内部包含可变 LRU 缓存与单卡上下文，严禁在多个线程间直接并发调用同一个 `SuccessTTSEngine`。多线程或 HTTP 服务并发场景请统一经由 `AsyncDubbingPipeline`（Stage 2 独占单 GPU 线程）调度。
 
 ### Phase 2 实机基准数据（RX 6800 XT 16GB / ROCm，48 句黄金评测集）
 
 | 配置方案 | 并发模式 | 精度与解码配置 | 实测吞吐 | 峰值显存 | 结论 |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| **`pc_16g` 单进程 B=1** | `1 worker` | `FP32 + num_beams=1 + 64槽缓存 + 关Qwen` | `715.3 句/h` | `7.54 GB` | 稳定基线 |
-| **`pc_16g` 单进程 B=2（默认）** | `1 worker` | `FP32 + Micro-Batching B=2` | **`930.9 句/h`** | **`8.13 GB`** | 默认保守稳态档位（RTF `0.903`） |
-| **`pc_16g` 单进程 B=4（显式开启）** | `1 worker` | `FP32 + Micro-Batching B=4` (`--micro-batch-size 4`) | **`1,119.0 句/h`** | **`9.34 GB`** | 高吞吐档位（RTF `0.780`，仍低于现役单句 `9.74 GB`） |
+| **`pc_16g` 单进程 B=1（默认）** | `1 worker` | `FP32 + num_beams=1 + 64槽缓存 + 关Qwen` | `715.3 句/h` | `7.54 GB` | 当前默认保守稳定基线 |
+| **`pc_16g` 单进程 B=2（显式压测）** | `1 worker` | `FP32 + Micro-Batching B=2` (`--micro-batch-size 2`) | *待 `vq2emb` 修复后复测*（修复前历史值 `930.9 句/h`） | *待复测*（历史值 `8.13 GB`） | 旧 `B>1` 内容证据已作废，待等价闸门复测 |
+| **`pc_16g` 单进程 B=4（显式压测）** | `1 worker` | `FP32 + Micro-Batching B=4` (`--micro-batch-size 4`) | *待 `vq2emb` 修复后复测*（修复前历史值 `1,119.0 句/h`） | *待复测*（历史值 `9.34 GB`） | 旧 `B>1` 内容证据已作废，待等价闸门 + 240 句长稳复测后切默认 |
 | 双进程并发对比 | `2 workers` | 两份独立 `FP32` 权重并发 | `541 句/h` | `15.18 GB` | 权重叠加接近满载 + 显存带宽争抢，吞吐反降（已淘汰） |
 
 > **结论**：`pc_16g` 档位固定 `recommended_workers=1`，走单进程内 `micro_batch_size` 共享同一份模型权重，不采用多进程并发。
@@ -157,7 +164,7 @@ with AsyncDubbingPipeline(engine=engine, profile=profile) as pipe:
 
 ## 离线单元测试
 
-无需 GPU 或模型权重即可运行全套核心单测（涵盖合规文件校验、三端档位参数与 25 字阈值、30 条并发批处理流水线压测、异常传播、优雅关闭及服务端路由注册）：
+无需 GPU 或模型权重即可运行全套核心单测（涵盖合规文件校验、三端档位参数、30 条并发批处理流水线压测、异常传播、优雅关闭及服务端路由注册）：
 
 ```bash
 python -m unittest discover -s tests -v

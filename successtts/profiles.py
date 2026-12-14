@@ -50,16 +50,15 @@ class HardwareProfile:
 
 # Phase 2 RX 6800 XT (16GB ROCm) 实测依据（48 句黄金评测集，纯 FP32）：
 # - 单进程 B=1（FP32 + num_beams=1 + 64 槽缓存 + 关 Qwen）：715.3 句/h，RTF 1.185，峰值显存 7.54 GB；
-# - 单进程真 Micro-Batching B=2：930.9 句/h，RTF 0.903，峰值显存 8.13 GB；
-# - 单进程真 Micro-Batching B=4：1,119.0 句/h，RTF 0.780，峰值显存 9.34 GB（比现役单句 9.74 GB 还省显存！）；
+# - 注：vq2emb 广播串音修复前的旧 B=2/B=4 内容证据已作废；待修复后重跑 B=1/2/4 等价闸门
+#   + 240 句长稳全量回读全部通过后，再将 pc_16g 默认切回 B=4；
+#   当前默认保守设为 micro_batch_size=1，支持通过 `--micro-batch-size 4`（或 2）显式压测。
 # - 双进程并发因两份 FP32 权重叠加达 15.18 GB + 带宽争抢，吞吐反跌至 541 句/h（已淘汰）。
-# 遵照架构评审建议，pc_16g 默认保守设为 micro_batch_size=2；待 240 句长稳与贪心等价实测全部验收通过后再默认切 4，
-# 当前可通过 `--micro-batch-size 4` 显式开启。
 PC_16G_PROFILE = HardwareProfile(
     name="pc_16g",
     description=(
-        "RX 6800 XT 16GB ROCm (single-process FP32 micro-batch default B=2: 930.9 lines/h @ 8.13GB; "
-        "opt-in --micro-batch-size 4: 1,119.0 lines/h @ 9.34GB)"
+        "RX 6800 XT 16GB ROCm (single-process FP32 conservative default B=1: 715.3 lines/h @ 7.54GB; "
+        "opt-in --micro-batch-size 2/4 for post-vq2emb-fix parity & soak re-verification)"
     ),
     backend="pytorch",
     use_fp16=False,
@@ -69,13 +68,18 @@ PC_16G_PROFILE = HardwareProfile(
     cache_size=64,
     recommended_workers=1,
     prefetch_size=8,
-    micro_batch_size=2,
+    micro_batch_size=1,
     max_chars=None,
 )
 
+# 按双顾问会审共识取消 25 字硬切（max_chars=None），改由平台调度优先派发短句；
+# 若长句在 8GB 显存上发生 OOM，引擎抛出专门异常 SuccessTTSOOMError 供平台退回 PC 节点重跑。
 HANDHELD_8G_PROFILE = HardwareProfile(
     name="handheld_8g",
-    description="RX 7600M XT 8GB eGPU dock (~6.1GB resident FP16, 25-char line cap)",
+    description=(
+        "RX 7600M XT 8GB eGPU dock (~6.1GB resident FP16; no hard max_chars cap, "
+        "prefer short-line scheduling and fall back to PC on SuccessTTSOOMError)"
+    ),
     backend="pytorch",
     use_fp16=True,
     s2mel_fp16=True,
@@ -85,7 +89,7 @@ HANDHELD_8G_PROFILE = HardwareProfile(
     recommended_workers=1,
     prefetch_size=2,
     micro_batch_size=1,
-    max_chars=25,
+    max_chars=None,
 )
 
 # 注：SuccessTTSEngine 当前仅执行 PyTorch 后端（FP16 + num_beams=1）；

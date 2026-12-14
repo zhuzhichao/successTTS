@@ -60,12 +60,12 @@ class TestHardwareProfiles(unittest.TestCase):
         self.assertEqual(p.cache_size, 64)
         self.assertEqual(p.recommended_workers, 1)
         self.assertEqual(p.prefetch_size, 8)
-        self.assertEqual(p.micro_batch_size, 2)
+        self.assertEqual(p.micro_batch_size, 1)
         self.assertIsNone(p.max_chars)
         # Long line allowed on pc_16g
         p.validate_text("这是一段超过二十五个字的测试游戏角色长台词，用于在十六G显存桌面端进行验证。")
 
-    def test_handheld_8g_profile_and_25_char_limit(self) -> None:
+    def test_handheld_8g_profile_and_max_chars_override(self) -> None:
         p = get_profile("handheld_8g")
         self.assertEqual(p.backend, "pytorch")
         self.assertTrue(p.use_fp16)
@@ -76,18 +76,18 @@ class TestHardwareProfiles(unittest.TestCase):
         self.assertEqual(p.recommended_workers, 1)
         self.assertEqual(p.prefetch_size, 2)
         self.assertEqual(p.micro_batch_size, 1)
-        self.assertEqual(p.max_chars, 25)
+        self.assertIsNone(p.max_chars)
 
-        # Exactly 25 chars should pass
-        text_25 = "一二三四五六七八九十一二三四五六七八九十一二三四五"
-        self.assertEqual(len(text_25), 25)
-        p.validate_text(text_25)
-
-        # 26 chars should fail
-        text_26 = text_25 + "六"
+        # Long line is allowed by default on handheld_8g (scheduler prefers short lines; OOM falls back to PC)
+        text_26 = "一二三四五六七八九十一二三四五六七八九十一二三四五六"
         self.assertEqual(len(text_26), 26)
+        p.validate_text(text_26)
+
+        # Explicit max_chars override still enforces length cap
+        p_capped = p.with_overrides(max_chars=25)
+        p_capped.validate_text(text_26[:25])
         with self.assertRaises(ValueError):
-            p.validate_text(text_26)
+            p_capped.validate_text(text_26)
 
         # Empty text should fail
         with self.assertRaises(ValueError):

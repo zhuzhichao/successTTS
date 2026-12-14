@@ -58,6 +58,7 @@ class BatchItemRequest(BaseModel):
     num_beams: Optional[int] = None
     seed: int = 0
     strict_deterministic: bool = False
+    max_mel_tokens: int = 1500
     output_path: Optional[str] = None
 
 
@@ -350,6 +351,7 @@ def create_app(
                     num_beams=item.num_beams,
                     seed=item.seed,
                     strict_deterministic=item.strict_deterministic,
+                    max_mel_tokens=item.max_mel_tokens,
                     output_path=item.output_path,
                 )
                 submitted.append((idx, job_id, pipe.submit(job)))

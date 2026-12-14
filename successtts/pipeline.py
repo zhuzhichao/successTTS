@@ -43,6 +43,7 @@ class DubbingJob:
     diffusion_steps: Optional[int] = None
     seed: int = 0
     strict_deterministic: bool = False
+    max_mel_tokens: int = 1500
     interval_silence_ms: int = 200
     output_path: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -59,6 +60,7 @@ class DubbingJob:
             diffusion_steps=self.diffusion_steps,
             seed=self.seed,
             strict_deterministic=self.strict_deterministic,
+            max_mel_tokens=self.max_mel_tokens,
             interval_silence_ms=self.interval_silence_ms,
             output_path=self.output_path,
         )
@@ -274,7 +276,7 @@ class AsyncDubbingPipeline:
         job = entry[0]
         if job.strict_deterministic:
             return ("strict", id(job))
-        return (job.num_beams, job.cfg_rate, job.repetition_penalty, job.diffusion_steps)
+        return (job.num_beams, job.cfg_rate, job.repetition_penalty, job.diffusion_steps, job.max_mel_tokens)
 
     def _default_encode(self, job: DubbingJob, raw_result: Any) -> Tuple[bytes, int, float, Dict[str, Any]]:
         if isinstance(raw_result, SynthesisResult):
@@ -546,10 +548,27 @@ class AsyncDubbingPipeline:
             self._prefetch_executor.submit(self._prefetch_task, job, future, t_submit)
             return future
 
-    def run_batch(self, jobs: Sequence[DubbingJob]) -> List[DubbingOutput]:
-        """Submit a batch of jobs concurrently and return outputs in original input order."""
+    def run_batch(
+        self,
+        jobs: Sequence[DubbingJob],
+        return_exceptions: bool = False,
+    ) -> List[Union[DubbingOutput, Exception]]:
+        """Submit a batch of jobs concurrently and return outputs in original input order.
+
+        When ``return_exceptions=True``, per-item failures are returned as ``Exception``
+        instances in their original slots instead of raising on the first failure and
+        discarding completed sibling results.
+        """
         futures = [self.submit(job) for job in jobs]
-        return [f.result() for f in futures]
+        if not return_exceptions:
+            return [f.result() for f in futures]
+        results: List[Union[DubbingOutput, Exception]] = []
+        for f in futures:
+            try:
+                results.append(f.result())
+            except Exception as exc:
+                results.append(exc)
+        return results
 
     def shutdown(self, wait: bool = True) -> None:
         """Gracefully drain queues and stop all worker threads. Idempotent."""

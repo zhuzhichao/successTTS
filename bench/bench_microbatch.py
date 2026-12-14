@@ -8,6 +8,7 @@ duration & WAV parity. Supports ``--dry-run`` for zero-GPU offline verification.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -66,6 +67,24 @@ def decode_wav_float32(wav_bytes: bytes) -> Tuple[np.ndarray, int]:
     return pcm16.astype(np.float32) / 32767.0, sr
 
 
+def _find_first_code_divergence(
+    base_segs: Sequence[Sequence[int]],
+    cand_segs: Sequence[Sequence[int]],
+) -> Optional[Tuple[int, int, int, int]]:
+    """Return ``(segment_index, first_diverge_step, base_len, cand_len)`` or ``None`` if identical."""
+    n_segs = max(len(base_segs), len(cand_segs))
+    for seg_idx in range(n_segs):
+        b_seg = list(base_segs[seg_idx]) if seg_idx < len(base_segs) else []
+        c_seg = list(cand_segs[seg_idx]) if seg_idx < len(cand_segs) else []
+        min_len = min(len(b_seg), len(c_seg))
+        for step in range(min_len):
+            if int(b_seg[step]) != int(c_seg[step]):
+                return seg_idx, step, len(b_seg), len(c_seg)
+        if len(b_seg) != len(c_seg):
+            return seg_idx, min_len, len(b_seg), len(c_seg)
+    return None
+
+
 def compare_against_baseline(
     baseline: Dict[str, SynthesisResult],
     candidate: Dict[str, SynthesisResult],
@@ -75,15 +94,47 @@ def compare_against_baseline(
     wav_rmses: List[float] = []
     wav_max_abs: List[float] = []
     per_sample_diffs: List[Tuple[float, str, float, float]] = []
+    empty_output_samples: List[str] = []
+    duration_anomaly_samples: List[str] = []
+
+    code_compared_samples = 0
+    code_exact_matches = 0
+    code_mismatches: List[Dict[str, Any]] = []
 
     for sid, base_res in baseline.items():
         cand_res = candidate.get(sid)
         if cand_res is None:
+            empty_output_samples.append(sid)
             continue
+        if cand_res.duration <= 0.0 or len(cand_res.wav_bytes) <= 44:
+            empty_output_samples.append(sid)
+
         d_diff = abs(cand_res.duration - base_res.duration)
+        rel_diff_pct = d_diff / max(base_res.duration, 1e-6) * 100.0
         dur_diffs.append(d_diff)
-        dur_rel_diffs.append(d_diff / max(base_res.duration, 1e-6) * 100.0)
+        dur_rel_diffs.append(rel_diff_pct)
         per_sample_diffs.append((d_diff, sid, float(base_res.duration), float(cand_res.duration)))
+        if rel_diff_pct > 50.0:
+            duration_anomaly_samples.append(sid)
+
+        base_codes = (base_res.save_evidence or {}).get("exported_codes")
+        cand_codes = (cand_res.save_evidence or {}).get("exported_codes")
+        if base_codes is not None and cand_codes is not None:
+            code_compared_samples += 1
+            div = _find_first_code_divergence(base_codes, cand_codes)
+            if div is None:
+                code_exact_matches += 1
+            else:
+                seg_idx, first_step, b_len, c_len = div
+                code_mismatches.append(
+                    {
+                        "sample_id": sid,
+                        "segment_index": int(seg_idx),
+                        "first_diverge_step": int(first_step),
+                        "base_code_len": int(b_len),
+                        "cand_code_len": int(c_len),
+                    }
+                )
 
         w_base, _ = decode_wav_float32(base_res.wav_bytes)
         w_cand, _ = decode_wav_float32(cand_res.wav_bytes)
@@ -103,6 +154,13 @@ def compare_against_baseline(
         }
         for diff_s, sid, b_dur, c_dur in per_sample_diffs[:5]
     ]
+    code_mismatches.sort(key=lambda item: (item["first_diverge_step"], item["sample_id"]))
+    code_exact_match_rate = (
+        float(code_exact_matches / code_compared_samples) if code_compared_samples > 0 else 0.0
+    )
+    first_diverge_step = (
+        int(code_mismatches[0]["first_diverge_step"]) if code_mismatches else None
+    )
 
     return {
         "compared_samples": float(len(dur_diffs)),
@@ -111,8 +169,37 @@ def compare_against_baseline(
         "duration_mean_rel_diff_pct": float(np.mean(dur_rel_diffs)) if dur_rel_diffs else 0.0,
         "wav_mean_rmse": float(np.mean(wav_rmses)) if wav_rmses else 0.0,
         "wav_max_abs_diff": float(np.max(wav_max_abs)) if wav_max_abs else 0.0,
+        "code_compared_samples": int(code_compared_samples),
+        "code_exact_match_rate": code_exact_match_rate,
+        "code_exact_match_pct": round(code_exact_match_rate * 100.0, 2),
+        "first_diverge_step": first_diverge_step,
+        "code_mismatches": code_mismatches[:10],
+        "empty_output_samples": empty_output_samples,
+        "duration_anomaly_samples": duration_anomaly_samples,
         "top5_duration_diff_samples": top5,
     }
+
+
+def _build_synthetic_dry_run_samples(limit: Optional[int] = None) -> List[Dict[str, Any]]:
+    texts = [
+        "准备迎敌，别让他们靠近城门！",
+        "放心，交给我来断后。",
+        "前方的迷雾里好像有东西在移动。",
+        "收到指令，立刻前往东南方高地支援。",
+        "这把武器虽然老旧，但关键时刻从未让我失望。",
+        "小心脚下的陷阱，刚才那道光不是自然现象。",
+        "全员注意，三秒后同步发起突击！",
+        "你确定要一个人进入遗迹深处吗？",
+        "别担心，我已经把补给箱藏在桥洞下面了。",
+        "信号恢复了，总部正在传输最新坐标。",
+        "今晚的风声不太对劲，大家轮流守夜。",
+        "任务完成，准备撤离返回营地。",
+    ]
+    n = min(len(texts), int(limit)) if limit is not None else len(texts)
+    return [
+        {"sample_id": f"dryrun_{i:03d}", "text": texts[i], "spk_wav": "dryrun_ref.wav"}
+        for i in range(max(1, n))
+    ]
 
 
 class DryRunMockEngine:
@@ -121,14 +208,30 @@ class DryRunMockEngine:
     def __init__(self, base_step_ms: float = 1.5) -> None:
         self.base_step_ms = float(base_step_ms)
 
-    def _synth_one(self, params: SynthesisParams) -> SynthesisResult:
-        # Deterministic waveform keyed by text + seed so B=1 and B>1 match exactly
-        text_len = max(1, len(params.text.strip()))
+    def _synth_one(self, params: SynthesisParams, batch_size: int = 1) -> SynthesisResult:
+        # Deterministic waveform & discrete codes keyed by text + seed so B=1 and B>1 match exactly
+        stripped = params.text.strip()
+        text_len = max(1, len(stripped))
+        if params.injected_codes is not None and params.injected_codes:
+            codes_seg = [int(c) for c in params.injected_codes[0]]
+        else:
+            codes_seg = [
+                100 + ((ord(ch) + int(params.seed) + idx) % 500)
+                for idx, ch in enumerate(stripped)
+            ]
         num_samples = min(DEFAULT_SAMPLING_RATE * 6, max(2205, text_len * 441))
         t = np.arange(num_samples, dtype=np.float32) / float(DEFAULT_SAMPLING_RATE)
         freq = 200.0 + float((sum(ord(c) for c in params.text) + params.seed) % 300)
         wav = (0.45 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
         pcm16, ev = apply_pre_pcm_peak_limit_v2([wav], sampling_rate=DEFAULT_SAMPLING_RATE)
+        code_sha = hashlib.sha256(",".join(str(c) for c in codes_seg).encode("utf-8")).hexdigest()
+        ev["code_len"] = len(codes_seg)
+        ev["segment_code_lens"] = [len(codes_seg)]
+        ev["code_sha256"] = code_sha
+        ev["segment_code_sha256"] = [code_sha]
+        ev["reproducibility_level"] = "strict_single" if batch_size <= 1 else "batch_best_effort"
+        if params.export_codes:
+            ev["exported_codes"] = [codes_seg]
         wav_bytes = encode_pcm16_wav_bytes(pcm16, sampling_rate=DEFAULT_SAMPLING_RATE)
         duration = pcm16.shape[0] / float(DEFAULT_SAMPLING_RATE)
         return SynthesisResult(
@@ -150,13 +253,15 @@ class DryRunMockEngine:
         # Simulate shared-weight bandwidth amortization: sublinear batch latency
         sim_s = (self.base_step_ms / 1000.0) * (1.0 + 0.18 * (len(prepared_batch) - 1))
         time.sleep(sim_s)
-        return [self._synth_one(p) for p in prepared_batch]
+        bsz = len(prepared_batch)
+        return [self._synth_one(p, batch_size=bsz) for p in prepared_batch]
 
 
 def build_params_list(
     samples: Sequence[Dict[str, Any]],
     seed: int,
     do_sample: bool = True,
+    export_codes: bool = True,
 ) -> List[Tuple[str, SynthesisParams]]:
     pairs: List[Tuple[str, SynthesisParams]] = []
     for row in samples:
@@ -168,6 +273,7 @@ def build_params_list(
             emo_alpha=float(row["default_emo_alpha"]) if row.get("default_emo_alpha") is not None else None,
             seed=int(seed),
             do_sample=bool(do_sample),
+            export_codes=bool(export_codes),
         )
         pairs.append((sid, params))
     return pairs
@@ -318,9 +424,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--greedy-parity",
         action="store_true",
         help=(
-            "Use greedy GPT decoding (do_sample=False) with fixed per-sample CFM noise "
-            "to verify mathematical B=1 vs B>1 parity and print Top-5 duration diff sample IDs."
+            "Use greedy GPT decoding (do_sample=False) with fixed per-sample CFM noise and export_codes=True "
+            "to verify mathematical B=1 vs B>1 parity (code_exact_match_rate, first_diverge_step, Top-5 duration diffs)."
         ),
+    )
+    parser.add_argument(
+        "--fail-on-mismatch",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Return non-zero exit code if empty outputs, duration anomalies, or B=1 vs B>1 discrete code "
+            "mismatches exceed thresholds (defaults to True when --greedy-parity is set)."
+        ),
+    )
+    parser.add_argument(
+        "--min-code-match-rate",
+        type=float,
+        default=0.95,
+        help="Minimum required B=1 vs B>1 code_exact_match_rate (0.0-1.0) when --fail-on-mismatch is enabled (default: 0.95).",
+    )
+    parser.add_argument(
+        "--max-duration-rel-diff-pct",
+        type=float,
+        default=25.0,
+        help="Maximum allowed mean relative duration diff %% when --fail-on-mismatch is enabled (default: 25.0).",
     )
     parser.add_argument(
         "--dry-run",
@@ -330,19 +457,78 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def evaluate_parity_gate(
+    summaries: Sequence[Dict[str, Any]],
+    results_by_bsz: Dict[int, Dict[str, SynthesisResult]],
+    min_code_match_rate: float = 0.95,
+    max_duration_rel_diff_pct: float = 25.0,
+) -> List[str]:
+    """Evaluate hard parity & sanity gates across all benchmarked batch sizes."""
+    failures: List[str] = []
+    for bsz, res_map in results_by_bsz.items():
+        empty_ids = [
+            sid
+            for sid, res in res_map.items()
+            if res.duration <= 0.0 or len(res.wav_bytes) <= 44
+        ]
+        if empty_ids:
+            failures.append(f"B={bsz}: empty WAV output for samples {empty_ids[:5]}")
+
+    for s in summaries:
+        bsz = int(s["micro_batch_size"])
+        parity = s.get("parity_vs_b1")
+        if bsz <= 1 or not parity:
+            continue
+        if parity.get("empty_output_samples"):
+            failures.append(
+                f"B={bsz}: missing/empty outputs vs B=1 ({parity['empty_output_samples'][:5]})"
+            )
+        if parity.get("duration_anomaly_samples"):
+            failures.append(
+                f"B={bsz}: severe duration anomaly (>50% diff vs B=1) for {parity['duration_anomaly_samples'][:5]}"
+            )
+        rel_diff = float(parity.get("duration_mean_rel_diff_pct", 0.0))
+        if rel_diff > float(max_duration_rel_diff_pct):
+            failures.append(
+                f"B={bsz}: duration_mean_rel_diff_pct={rel_diff:.2f}% exceeds threshold {max_duration_rel_diff_pct:.2f}%"
+            )
+        code_compared = int(parity.get("code_compared_samples", 0))
+        if code_compared > 0:
+            match_rate = float(parity.get("code_exact_match_rate", 0.0))
+            if match_rate < float(min_code_match_rate):
+                failures.append(
+                    f"B={bsz}: code_exact_match_rate={match_rate * 100.0:.2f}% < threshold {min_code_match_rate * 100.0:.2f}% "
+                    f"(first_diverge_step={parity.get('first_diverge_step')})"
+                )
+    return failures
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
     eval_path = Path(args.eval_set)
-    if not eval_path.is_file():
-        raise SystemExit(f"Eval set not found: {eval_path}")
+    if eval_path.is_file():
+        samples = load_eval_samples(eval_path, limit=args.limit)
+    else:
+        fallback_eval = REPO_ROOT.parent / "indextts_lab" / "eval" / "eval_set_48.jsonl"
+        if args.eval_set == DEFAULT_EVAL_SET and fallback_eval.is_file():
+            eval_path = fallback_eval
+            samples = load_eval_samples(eval_path, limit=args.limit)
+        elif args.dry_run:
+            samples = _build_synthetic_dry_run_samples(limit=args.limit)
+        else:
+            raise SystemExit(f"Eval set not found: {eval_path}")
 
-    samples = load_eval_samples(eval_path, limit=args.limit)
     if not samples:
         raise SystemExit(f"Eval set is empty: {eval_path}")
 
-    sample_pairs = build_params_list(samples, seed=args.seed, do_sample=not args.greedy_parity)
+    sample_pairs = build_params_list(
+        samples,
+        seed=args.seed,
+        do_sample=not args.greedy_parity,
+        export_codes=True,
+    )
 
     if args.dry_run:
         engine: Any = DryRunMockEngine()
@@ -361,6 +547,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         engine.synthesize_batch([sample_pairs[0][1]])
 
     summaries: List[Dict[str, Any]] = []
+    results_by_bsz: Dict[int, Dict[str, SynthesisResult]] = {}
     baseline_results: Optional[Dict[str, SynthesisResult]] = None
     repeat_rounds = max(1, int(args.repeat))
 
@@ -408,8 +595,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         summary["per_round_vram_gb"] = [rs["peak_vram_gb"] for rs in round_summaries]
         summary["per_round_lines_per_hour"] = [rs["lines_per_hour"] for rs in round_summaries]
         res_map = first_res_map
+        results_by_bsz[int(bsz)] = res_map
         if bsz == 1 and baseline_results is None:
             baseline_results = res_map
+            code_count = sum(
+                1 for r in res_map.values() if (r.save_evidence or {}).get("exported_codes") is not None
+            )
             summary["parity_vs_b1"] = {
                 "compared_samples": float(len(res_map)),
                 "duration_mae_s": 0.0,
@@ -417,30 +608,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "duration_mean_rel_diff_pct": 0.0,
                 "wav_mean_rmse": 0.0,
                 "wav_max_abs_diff": 0.0,
+                "code_compared_samples": int(code_count),
+                "code_exact_match_rate": 1.0 if code_count > 0 else 0.0,
+                "code_exact_match_pct": 100.0 if code_count > 0 else 0.0,
+                "first_diverge_step": None,
+                "code_mismatches": [],
+                "empty_output_samples": [],
+                "duration_anomaly_samples": [],
             }
         elif baseline_results is not None:
             summary["parity_vs_b1"] = compare_against_baseline(baseline_results, res_map)
         summaries.append(summary)
+
+    fail_on_mismatch = bool(args.greedy_parity) if args.fail_on_mismatch is None else bool(args.fail_on_mismatch)
+    gate_failures = evaluate_parity_gate(
+        summaries=summaries,
+        results_by_bsz=results_by_bsz,
+        min_code_match_rate=args.min_code_match_rate,
+        max_duration_rel_diff_pct=args.max_duration_rel_diff_pct,
+    )
+    gate_passed = len(gate_failures) == 0
 
     report = {
         "eval_set": str(eval_path),
         "num_samples": len(sample_pairs),
         "seed": int(args.seed),
         "greedy_parity": bool(args.greedy_parity),
+        "fail_on_mismatch": fail_on_mismatch,
+        "gate_passed": gate_passed,
+        "gate_failures": gate_failures,
         "dry_run": bool(args.dry_run),
         "profile": args.profile,
         "results": summaries,
     }
 
-    print("| B | Batches | Avg B | Wall (s) | Audio (s) | Lines/h | RTF | Peak VRAM (GB) | Dur MAE (s) | WAV RMSE |")
-    print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print(
+        "| B | Batches | Avg B | Wall (s) | Audio (s) | Lines/h | RTF | Peak VRAM (GB) "
+        "| Dur MAE (s) | WAV RMSE | Code Match | First Diverge |"
+    )
+    print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for s in summaries:
         parity = s.get("parity_vs_b1", {})
+        code_pct = parity.get("code_exact_match_pct")
+        code_str = f"{code_pct:.1f}%" if code_pct is not None else "n/a"
+        div_step = parity.get("first_diverge_step")
+        div_str = "-" if div_step is None else str(div_step)
         print(
             f"| {s['micro_batch_size']} | {s['num_batches']} | {s['avg_batch_size']:.2f} "
             f"| {s['wall_s']:.3f} | {s['total_audio_s']:.2f} | {s['lines_per_hour']:.1f} "
             f"| {s['rtf']:.4f} | {s['peak_vram_gb']:.3f} "
-            f"| {parity.get('duration_mae_s', 0.0):.4f} | {parity.get('wav_mean_rmse', 0.0):.6f} |"
+            f"| {parity.get('duration_mae_s', 0.0):.4f} | {parity.get('wav_mean_rmse', 0.0):.6f} "
+            f"| {code_str} | {div_str} |"
         )
 
     for s in summaries:
@@ -453,11 +671,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"  - {item['sample_id']}: base={item['base_duration_s']:.4f}s "
                     f"cand={item['cand_duration_s']:.4f}s diff={item['abs_diff_s']:.4f}s"
                 )
+        mismatches = parity.get("code_mismatches") or []
+        if mismatches:
+            print(f"\nDiscrete code mismatches vs B=1 (B={s['micro_batch_size']}):")
+            for item in mismatches[:5]:
+                print(
+                    f"  - {item['sample_id']} seg[{item['segment_index']}]: "
+                    f"first_diverge_step={item['first_diverge_step']} "
+                    f"(base_len={item['base_code_len']}, cand_len={item['cand_code_len']})"
+                )
 
     if args.out_json:
         out_path = Path(args.out_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if fail_on_mismatch and not gate_passed:
+        print("\n[GATE FAILED] Parity gate violations:", file=sys.stderr)
+        for reason in gate_failures:
+            print(f"  - {reason}", file=sys.stderr)
+        return 1
 
     return 0
 

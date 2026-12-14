@@ -340,9 +340,10 @@ class TestEngineSynthesizeBatchMock(unittest.TestCase):
         class MockQuantizer:
             def vq2emb(self, codes_3d):
                 # Mirror real ResidualVQ.vq2emb layout: [num_quantizers=1, B, T]
+                # Values strictly depend on each row's input codes to catch Batch[0] broadcast crosstalk.
                 num_q, bsz, t_len = codes_3d.shape
                 assert num_q == 1, f"Expected [1, B, T], got {tuple(codes_3d.shape)}"
-                return torch.ones((bsz, 16, t_len), device=codes_3d.device)
+                return codes_3d[0].unsqueeze(1).float().expand(bsz, 16, t_len).clone()
 
         class MockSemanticCodec:
             quantizer = MockQuantizer()
@@ -413,6 +414,102 @@ class TestEngineSynthesizeBatchMock(unittest.TestCase):
             with wave.open(io.BytesIO(res.wav_bytes), "rb") as wf:
                 self.assertEqual(wf.getframerate(), DEFAULT_SAMPLING_RATE)
                 self.assertGreater(wf.getnframes(), 0)
+
+    def test_no_cross_sample_crosstalk_in_batched_vq2emb(self) -> None:
+        """Regression test: B=3 distinct code sequences must never suffer Batch[0] broadcast pollution."""
+        engine, _ = self._build_mock_engine()
+
+        # Zero out gpt_layer so s_infer == vq2emb(safe_codes.unsqueeze(0)).transpose(1, 2)
+        with torch.no_grad():
+            engine.model.s2mel.models["gpt_layer"].weight.zero_()
+            engine.model.s2mel.models["gpt_layer"].bias.zero_()
+
+        captured_lr_inputs: List[torch.Tensor] = []
+        captured_bigvgan_inputs: List[torch.Tensor] = []
+
+        class PassThroughLengthRegulator:
+            def __call__(self, x, ylens=None, n_quantizers=3, f0=None):
+                captured_lr_inputs.append(x.detach().clone())
+                t_out = int(ylens.max().item())
+                # Preserve the mean code value per sample so CFM/BigVGAN remain strictly code-sensitive
+                val = x.mean(dim=1, keepdim=True)  # (1, 1, 16)
+                return (val.expand(x.shape[0], t_out, x.shape[2]).clone(),)
+
+        class CodeSensitiveCFM:
+            in_channels = 8
+            zero_prompt_speech_token = False
+
+            def estimator(self, x, prompt_x, x_lens, t, style, cond):
+                # Velocity directly reflects cond[:, :, :8] (zero-CFG still carries cond in first half)
+                return cond[:, :, :8].transpose(1, 2)
+
+        def capture_bigvgan(mel: torch.Tensor) -> torch.Tensor:
+            captured_bigvgan_inputs.append(mel.detach().clone())
+            mean_val = float(mel.mean().item())
+            return torch.full((mel.shape[0], 1, mel.shape[-1] * 16), mean_val * 1e-4, dtype=torch.float32)
+
+        engine.model.s2mel.models["length_regulator"] = PassThroughLengthRegulator()
+        engine.model.s2mel.models["cfm"] = CodeSensitiveCFM()
+        engine.model.bigvgan = capture_bigvgan
+
+        distinct_codes = [
+            [11, 12, 13, 14],
+            [101, 102, 103, 104, 105],
+            [501, 502, 503],
+        ]
+        batch_params = [
+            SynthesisParams(
+                text="第一句",
+                spk_audio_prompt="/tmp/mock_spk_0.wav",
+                seed=10,
+                diffusion_steps=2,
+                injected_codes=[distinct_codes[0]],
+                export_codes=True,
+            ),
+            SynthesisParams(
+                text="第二句长一点",
+                spk_audio_prompt="/tmp/mock_spk_1.wav",
+                seed=20,
+                diffusion_steps=2,
+                injected_codes=[distinct_codes[1]],
+                export_codes=True,
+            ),
+            SynthesisParams(
+                text="第三句",
+                spk_audio_prompt="/tmp/mock_spk_2.wav",
+                seed=30,
+                diffusion_steps=2,
+                injected_codes=[distinct_codes[2]],
+                export_codes=True,
+            ),
+        ]
+
+        # Run B=3 batched
+        batched_results = engine.synthesize_batch(batch_params, max_batch_size=4)
+        self.assertEqual(len(batched_results), 3)
+        self.assertEqual(len(captured_lr_inputs), 3)
+        self.assertEqual(len(captured_bigvgan_inputs), 3)
+        batched_lr = list(captured_lr_inputs)
+        batched_mels = list(captured_bigvgan_inputs)
+
+        # Verify each row's length_regulator input matches ONLY its own discrete codes (never row 0's)
+        for b, expected_codes in enumerate(distinct_codes):
+            expected_tensor = torch.tensor(expected_codes, dtype=torch.float32).view(1, -1, 1).expand(1, -1, 16)
+            torch.testing.assert_close(batched_lr[b], expected_tensor, atol=0.0, rtol=0.0)
+            if b > 0:
+                self.assertNotAlmostEqual(
+                    float(batched_lr[b].mean().item()),
+                    float(batched_lr[0].mean().item()),
+                    places=2,
+                )
+
+        # Verify B=3 BigVGAN inputs match B=1 single-utterance execution bit-for-bit
+        for b, params in enumerate(batch_params):
+            captured_lr_inputs.clear()
+            captured_bigvgan_inputs.clear()
+            engine.synthesize(params)
+            torch.testing.assert_close(batched_lr[b], captured_lr_inputs[0], atol=0.0, rtol=0.0)
+            torch.testing.assert_close(batched_mels[b], captured_bigvgan_inputs[0], atol=1e-5, rtol=1e-5)
 
 
 class TestAsyncPipelineMicroBatching(unittest.TestCase):
@@ -489,7 +586,7 @@ class TestAsyncPipelineMicroBatching(unittest.TestCase):
         self.assertTrue(all(1 <= sz <= 4 for sz in observed_batch_sizes), f"Exceeded B=4: {observed_batch_sizes}")
 
     def test_profile_and_server_cli_micro_batch_size(self) -> None:
-        self.assertEqual(get_profile("pc_16g").micro_batch_size, 2)
+        self.assertEqual(get_profile("pc_16g").micro_batch_size, 1)
         self.assertEqual(get_profile("colab_l4_pytorch").micro_batch_size, 4)
         parser = server_mod.build_arg_parser()
         args = parser.parse_args(["--profile", "pc_16g", "--micro-batch-size", "4"])
