@@ -48,17 +48,16 @@ class HardwareProfile:
         return replace(self, **kwargs)
 
 
-# Phase 2 RX 6800 XT (16GB ROCm) 实测依据（48 句黄金评测集，纯 FP32）：
-# - 单进程 B=1（FP32 + num_beams=1 + 64 槽缓存 + 关 Qwen）：715.3 句/h，RTF 1.185，峰值显存 7.54 GB；
-# - 注：vq2emb 广播串音修复前的旧 B=2/B=4 内容证据已作废；待修复后重跑 B=1/2/4 等价闸门
-#   + 240 句长稳全量回读全部通过后，再将 pc_16g 默认切回 B=4；
-#   当前默认保守设为 micro_batch_size=1，支持通过 `--micro-batch-size 4`（或 2）显式压测。
+# Phase 2 / P1-0 RX 6800 XT (16GB ROCm) 实测依据（48 句黄金评测集，纯 FP32）：
+# - 同配置 B=1：711.5 句/h，RTF 1.165，峰值显存 7.54 GB；
+# - 单进程 Micro-Batching B=4：单轮 1,033.3 句/h (+45.2%)，5 轮 240 句持续长稳 946.1 句/h (+33.0%)，
+#   峰值显存稳定 9.34 GB（零泄漏）；48 句全集确定性等价门禁 100.0% 离散语音码一致（CP1~CP4 全绿退出码 0）。
 # - 双进程并发因两份 FP32 权重叠加达 15.18 GB + 带宽争抢，吞吐反跌至 541 句/h（已淘汰）。
 PC_16G_PROFILE = HardwareProfile(
     name="pc_16g",
     description=(
-        "RX 6800 XT 16GB ROCm (single-process FP32 conservative default B=1: 715.3 lines/h @ 7.54GB; "
-        "opt-in --micro-batch-size 2/4 for post-vq2emb-fix parity & soak re-verification)"
+        "RX 6800 XT 16GB ROCm (single-process FP32 micro-batch B=4: 946.1 lines/h sustained / "
+        "1,033.3 lines/h single-pass @ 9.34GB; 48/48 deterministic parity verified)"
     ),
     backend="pytorch",
     use_fp16=False,
@@ -68,7 +67,7 @@ PC_16G_PROFILE = HardwareProfile(
     cache_size=64,
     recommended_workers=1,
     prefetch_size=8,
-    micro_batch_size=1,
+    micro_batch_size=4,
     max_chars=None,
 )
 

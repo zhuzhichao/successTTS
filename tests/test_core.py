@@ -60,7 +60,7 @@ class TestHardwareProfiles(unittest.TestCase):
         self.assertEqual(p.cache_size, 64)
         self.assertEqual(p.recommended_workers, 1)
         self.assertEqual(p.prefetch_size, 8)
-        self.assertEqual(p.micro_batch_size, 1)
+        self.assertEqual(p.micro_batch_size, 4)
         self.assertIsNone(p.max_chars)
         # Long line allowed on pc_16g
         p.validate_text("这是一段超过二十五个字的测试游戏角色长台词，用于在十六G显存桌面端进行验证。")

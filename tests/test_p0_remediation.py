@@ -220,7 +220,7 @@ class TestP01SegmentLevelBatchCap(unittest.TestCase):
         # pc_16g defaults conservatively to micro_batch_size=1; when explicitly given max_batch_size=2,
         # every GPU forward must be strictly capped to B <= 2!
         engine, call_log = _build_configurable_mock_engine(profile_name="pc_16g", max_tokens_per_seg=4)
-        self.assertEqual(engine.profile.micro_batch_size, 1)
+        self.assertEqual(engine.profile.micro_batch_size, 4)
 
         batch_params = [
             SynthesisParams(text="一二三四五六七八九十甲乙", spk_audio_prompt="/tmp/p0_mock_spk_0.wav", seed=10, diffusion_steps=2),
@@ -420,7 +420,7 @@ class TestP06ProfileDefaultsAndV3EmoAlpha(unittest.TestCase):
         field_names = {f.name for f in fields(p)}
         self.assertNotIn("max_batch_size", field_names)
         self.assertNotIn("lowvram_offload", field_names)
-        self.assertEqual(p.micro_batch_size, 1)
+        self.assertEqual(p.micro_batch_size, 4)
 
         # /v3/synthesize request without emo_alpha must leave emo_alpha=None on DubbingJob
         observed_emo_alphas: List[Optional[float]] = []
