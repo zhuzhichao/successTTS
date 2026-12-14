@@ -267,6 +267,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable v2 pronunciation/glossary frontend.",
     )
     parser.add_argument(
+        "--glossary-path",
+        default=None,
+        help="Glossary YAML path or built-in preset (e.g. hybrid, a, b).",
+    )
+    parser.add_argument(
+        "--save-wavs-dir",
+        default=None,
+        help="Optional directory to save synthesized WAVs (first repeat) per batch size.",
+    )
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="Number of consecutive rounds over the eval set for soak/stability testing (default: 1).",
+    )
+    parser.add_argument(
         "--out-json",
         default=None,
         help="Optional path to write JSON benchmark report.",
@@ -304,23 +320,59 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             device=args.device,
             lazy_load=False,
             frontend_v2=args.frontend_v2,
+            glossary_path=args.glossary_path,
         )
         # Warmup 1 sample so model compilation / caches stabilize before timed runs
         engine.synthesize_batch([sample_pairs[0][1]])
 
     summaries: List[Dict[str, Any]] = []
     baseline_results: Optional[Dict[str, SynthesisResult]] = None
+    repeat_rounds = max(1, int(args.repeat))
 
     for bsz in args.batch_sizes:
         if bsz < 1:
             raise SystemExit(f"Invalid batch size: {bsz}")
-        summary, res_map = run_benchmark_for_batch_size(
-            engine=engine,
-            sample_pairs=sample_pairs,
-            batch_size=bsz,
-            max_len_ratio=args.max_len_ratio,
-            dry_run=args.dry_run,
-        )
+        round_summaries: List[Dict[str, Any]] = []
+        first_res_map: Optional[Dict[str, SynthesisResult]] = None
+        for r_idx in range(repeat_rounds):
+            s_round, res_map = run_benchmark_for_batch_size(
+                engine=engine,
+                sample_pairs=sample_pairs,
+                batch_size=bsz,
+                max_len_ratio=args.max_len_ratio,
+                dry_run=args.dry_run,
+            )
+            round_summaries.append(s_round)
+            if r_idx == 0:
+                first_res_map = res_map
+                if args.save_wavs_dir:
+                    save_root = Path(args.save_wavs_dir) / f"b{bsz}"
+                    save_root.mkdir(parents=True, exist_ok=True)
+                    for sid, sres in res_map.items():
+                        (save_root / f"{sid}.wav").write_bytes(sres.wav_bytes)
+            if repeat_rounds > 1:
+                print(
+                    f"[soak B={bsz} round {r_idx + 1}/{repeat_rounds}] "
+                    f"lines/h={s_round['lines_per_hour']:.1f} rtf={s_round['rtf']:.4f} "
+                    f"vram_peak_gb={s_round['peak_vram_gb']:.3f}",
+                    flush=True,
+                )
+
+        assert first_res_map is not None
+        total_wall = sum(rs["wall_s"] for rs in round_summaries)
+        total_audio = sum(rs["total_audio_s"] for rs in round_summaries)
+        total_lines = len(sample_pairs) * repeat_rounds
+        summary = dict(round_summaries[0])
+        summary["repeat_rounds"] = repeat_rounds
+        summary["total_lines"] = total_lines
+        summary["wall_s"] = round(total_wall, 4)
+        summary["total_audio_s"] = round(total_audio, 4)
+        summary["lines_per_hour"] = round(total_lines * 3600.0 / total_wall, 2) if total_wall > 0 else 0.0
+        summary["rtf"] = round(total_wall / total_audio, 4) if total_audio > 0 else 0.0
+        summary["peak_vram_gb"] = round(max(rs["peak_vram_gb"] for rs in round_summaries), 3)
+        summary["per_round_vram_gb"] = [rs["peak_vram_gb"] for rs in round_summaries]
+        summary["per_round_lines_per_hour"] = [rs["lines_per_hour"] for rs in round_summaries]
+        res_map = first_res_map
         if bsz == 1 and baseline_results is None:
             baseline_results = res_map
             summary["parity_vs_b1"] = {
