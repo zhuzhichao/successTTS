@@ -1,5 +1,16 @@
 """successTTS: High-performance IndexTTS 2.0 derivative dubbing engine for game localization."""
 
+from .batching import (
+    LengthBucketBatcher,
+    build_gpt_latent_attention_mask,
+    build_stacked_cfg_x_lens,
+    cfm_solve_euler_batched,
+    extract_code_lengths,
+    pad_cat_conditions,
+    pad_cond_embeddings,
+    pad_ref_mels,
+    pad_text_tokens,
+)
 from .engine import (
     DEFAULT_SAMPLING_RATE,
     SAVE_POLICY_ID,
@@ -47,6 +58,15 @@ __all__ = [
     "PROFILES",
     "get_profile",
     "LRUTensorCache",
+    "LengthBucketBatcher",
+    "build_gpt_latent_attention_mask",
+    "build_stacked_cfg_x_lens",
+    "cfm_solve_euler_batched",
+    "extract_code_lengths",
+    "pad_cat_conditions",
+    "pad_cond_embeddings",
+    "pad_ref_mels",
+    "pad_text_tokens",
     "SuccessTTSEngine",
     "SynthesisParams",
     "SynthesisResult",

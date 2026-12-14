@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from .batching import LengthBucketBatcher
 from .engine import (
     DEFAULT_SAMPLING_RATE,
     SuccessTTSEngine,
@@ -76,6 +77,7 @@ class DubbingOutput:
 
 PrefetchFn = Callable[[DubbingJob], Dict[str, Any]]
 BackendFn = Callable[[DubbingJob, Dict[str, Any]], Any]
+BackendBatchFn = Callable[[Sequence[Tuple[DubbingJob, Dict[str, Any]]]], Sequence[Any]]
 EncodeFn = Callable[[DubbingJob, Any], Tuple[bytes, int, float, Dict[str, Any]]]
 
 
@@ -103,12 +105,15 @@ class AsyncDubbingPipeline:
         output_queue_size: Optional[int] = None,
         prefetch_workers: Optional[int] = None,
         encode_workers: Optional[int] = None,
+        micro_batch_size: Optional[int] = None,
+        max_len_ratio: float = 1.5,
         prefetch_fn: Optional[PrefetchFn] = None,
         backend_fn: Optional[BackendFn] = None,
+        backend_batch_fn: Optional[BackendBatchFn] = None,
         encode_fn: Optional[EncodeFn] = None,
     ) -> None:
-        if engine is None and backend_fn is None:
-            raise ValueError("Either 'engine' or 'backend_fn' must be provided.")
+        if engine is None and backend_fn is None and backend_batch_fn is None:
+            raise ValueError("Either 'engine', 'backend_fn', or 'backend_batch_fn' must be provided.")
 
         if profile is not None:
             self.profile = get_profile(profile)
@@ -118,11 +123,35 @@ class AsyncDubbingPipeline:
             self.profile = get_profile("pc_16g")
 
         self.engine = engine
+        self.micro_batch_size = max(
+            1, int(micro_batch_size if micro_batch_size is not None else self.profile.micro_batch_size)
+        )
+        self.max_len_ratio = float(max_len_ratio)
+        self._batcher: LengthBucketBatcher[Any] = LengthBucketBatcher(
+            max_batch_size=self.micro_batch_size,
+            max_len_ratio=self.max_len_ratio,
+        )
+
         self._prefetch_fn = prefetch_fn or self._default_prefetch
-        self._backend_fn = backend_fn or self._default_backend
+        if backend_fn is not None:
+            self._backend_fn = backend_fn
+        elif engine is not None:
+            self._backend_fn = self._default_backend
+        else:
+            assert backend_batch_fn is not None
+            self._backend_fn = lambda job, prepared: backend_batch_fn([(job, prepared)])[0]
+
+        if backend_batch_fn is not None:
+            self._backend_batch_fn: Optional[BackendBatchFn] = backend_batch_fn
+        elif engine is not None and backend_fn is None:
+            self._backend_batch_fn = self._default_backend_batch
+        else:
+            self._backend_batch_fn = None
+
         self._encode_fn = encode_fn or self._default_encode
 
-        self.prefetch_size = max(1, int(prefetch_size if prefetch_size is not None else self.profile.prefetch_size))
+        default_prefetch = max(self.profile.prefetch_size, self.micro_batch_size * 2) if self.micro_batch_size > 1 else self.profile.prefetch_size
+        self.prefetch_size = max(1, int(prefetch_size if prefetch_size is not None else default_prefetch))
         self.output_queue_size = max(1, int(output_queue_size if output_queue_size is not None else self.prefetch_size))
         self.prefetch_workers = max(
             1, int(prefetch_workers if prefetch_workers is not None else self.profile.recommended_workers)
@@ -179,6 +208,37 @@ class AsyncDubbingPipeline:
             "infer_v2_sha256": self.engine.infer_v2_sha256,
         }
 
+    def _default_backend_batch(
+        self,
+        batch_items: Sequence[Tuple[DubbingJob, Dict[str, Any]]],
+    ) -> List[Dict[str, Any]]:
+        assert self.engine is not None
+        prepared_batch = [(job.to_synthesis_params(), prepared) for job, prepared in batch_items]
+        raw_results = self.engine.synthesize_raw_segments_batch(prepared_batch)
+        return [
+            {
+                "segments": raw_segments,
+                "sampling_rate": DEFAULT_SAMPLING_RATE,
+                "timings": timings,
+                "infer_v2_sha256": self.engine.infer_v2_sha256,
+            }
+            for raw_segments, timings in raw_results
+        ]
+
+    @staticmethod
+    def _estimate_item_length(entry: Tuple[DubbingJob, Dict[str, Any], Any, float, float]) -> int:
+        job, prepared, *_ = entry
+        tokens = prepared.get("text_tokens") if isinstance(prepared, dict) else None
+        if isinstance(tokens, (list, tuple)):
+            return max(1, len(tokens))
+        text = prepared.get("text") if isinstance(prepared, dict) else None
+        return max(1, len(text or job.text))
+
+    @staticmethod
+    def _item_compat_key(entry: Tuple[DubbingJob, Dict[str, Any], Any, float, float]) -> Tuple[Any, ...]:
+        job = entry[0]
+        return (job.num_beams, job.cfg_rate, job.repetition_penalty, job.diffusion_steps)
+
     def _default_encode(self, job: DubbingJob, raw_result: Any) -> Tuple[bytes, int, float, Dict[str, Any]]:
         if isinstance(raw_result, SynthesisResult):
             return (
@@ -226,25 +286,84 @@ class AsyncDubbingPipeline:
         t_prefetch = time.perf_counter() - t0
         self._gpu_queue.put((job, prepared, future, t_submit, t_prefetch))
 
-    def _gpu_loop(self) -> None:
-        while True:
-            item = self._gpu_queue.get()
-            if item is _SENTINEL:
-                self._gpu_queue.task_done()
-                break
+    def _run_single_gpu_item(self, entry: Tuple[DubbingJob, Dict[str, Any], "Future[DubbingOutput]", float, float]) -> None:
+        job, prepared, future, t_submit, t_prefetch = entry
+        t0 = time.perf_counter()
+        try:
+            raw_result = self._backend_fn(job, prepared)
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+            self._gpu_queue.task_done()
+            return
+        t_gpu = time.perf_counter() - t0
+        self._gpu_queue.task_done()
+        self._encode_queue.put((job, raw_result, future, t_submit, t_prefetch, t_gpu))
 
-            job, prepared, future, t_submit, t_prefetch = item
+    def _gpu_loop(self) -> None:
+        if self.micro_batch_size <= 1 or self._backend_batch_fn is None:
+            while True:
+                item = self._gpu_queue.get()
+                if item is _SENTINEL:
+                    self._gpu_queue.task_done()
+                    break
+                self._run_single_gpu_item(item)
+            return
+
+        pending: List[Tuple[DubbingJob, Dict[str, Any], "Future[DubbingOutput]", float, float]] = []
+        saw_sentinel = False
+        max_buffer = max(self.micro_batch_size * 2, self.prefetch_size)
+
+        while True:
+            if not pending:
+                if saw_sentinel:
+                    break
+                item = self._gpu_queue.get()
+                if item is _SENTINEL:
+                    self._gpu_queue.task_done()
+                    break
+                pending.append(item)
+
+            # Non-blocking harvest of ready items from Stage 1 prefetch queue
+            while not saw_sentinel and len(pending) < max_buffer:
+                try:
+                    nxt = self._gpu_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if nxt is _SENTINEL:
+                    self._gpu_queue.task_done()
+                    saw_sentinel = True
+                    break
+                pending.append(nxt)
+
+            batch = self._batcher.pop_compatible_batch(
+                pending,
+                length_fn=self._estimate_item_length,
+                compat_key_fn=self._item_compat_key,
+            )
+            if len(batch) == 1:
+                self._run_single_gpu_item(batch[0])
+                continue
+
             t0 = time.perf_counter()
             try:
-                raw_result = self._backend_fn(job, prepared)
-            except BaseException as exc:
-                if not future.done():
-                    future.set_exception(exc)
-                self._gpu_queue.task_done()
+                batch_inputs = [(entry[0], entry[1]) for entry in batch]
+                raw_results = list(self._backend_batch_fn(batch_inputs))
+                if len(raw_results) != len(batch):
+                    raise RuntimeError(
+                        f"backend_batch_fn returned {len(raw_results)} results for batch of size {len(batch)}"
+                    )
+            except BaseException:
+                # Isolate faults: replay each item individually so one bad job never kills siblings
+                for entry in batch:
+                    self._run_single_gpu_item(entry)
                 continue
-            t_gpu = time.perf_counter() - t0
-            self._gpu_queue.task_done()
-            self._encode_queue.put((job, raw_result, future, t_submit, t_prefetch, t_gpu))
+
+            t_gpu = (time.perf_counter() - t0) / float(len(batch))
+            for entry, raw_result in zip(batch, raw_results):
+                job, _prepared, future, t_submit, t_prefetch = entry
+                self._gpu_queue.task_done()
+                self._encode_queue.put((job, raw_result, future, t_submit, t_prefetch, t_gpu))
 
     def _encode_loop(self) -> None:
         while True:

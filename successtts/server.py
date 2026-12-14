@@ -405,6 +405,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=os.environ.get("SUCCESSTTS_PINYIN_VOCAB_PATH", "") or None,
         help="Optional path to checkpoints/pinyin.vocab for --frontend-v2.",
     )
+    parser.add_argument(
+        "--micro-batch-size",
+        type=int,
+        default=None,
+        help="Override profile.micro_batch_size for single-process GPU micro-batching (e.g., 1, 2, 4).",
+    )
     return parser
 
 
@@ -416,6 +422,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         raise SystemExit("--model-dir (or SUCCESSTTS_MODEL_DIR) is required to start the server.")
 
     profile = get_profile(args.profile)
+    if args.micro_batch_size is not None:
+        if args.micro_batch_size < 1:
+            raise SystemExit("--micro-batch-size must be >= 1.")
+        profile = profile.with_overrides(micro_batch_size=int(args.micro_batch_size))
     engine = SuccessTTSEngine(
         profile=profile,
         model_dir=args.model_dir,

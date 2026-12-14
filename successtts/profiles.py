@@ -21,6 +21,7 @@ class HardwareProfile:
     recommended_workers: int = 1
     prefetch_size: int = 4
     max_batch_size: int = 1
+    micro_batch_size: int = 1
     lowvram_offload: bool = False
     max_chars: Optional[int] = None
     repetition_penalty: float = 10.0
@@ -65,6 +66,7 @@ PC_16G_PROFILE = HardwareProfile(
     recommended_workers=1,
     prefetch_size=4,
     max_batch_size=1,
+    micro_batch_size=1,
     lowvram_offload=False,
     max_chars=None,
 )
@@ -81,6 +83,7 @@ HANDHELD_8G_PROFILE = HardwareProfile(
     recommended_workers=1,
     prefetch_size=2,
     max_batch_size=1,
+    micro_batch_size=1,
     lowvram_offload=False,
     max_chars=25,
 )
@@ -97,6 +100,7 @@ COLAB_L4_TRT_PROFILE = HardwareProfile(
     recommended_workers=2,
     prefetch_size=6,
     max_batch_size=4,
+    micro_batch_size=4,
     lowvram_offload=False,
     max_chars=None,
 )
