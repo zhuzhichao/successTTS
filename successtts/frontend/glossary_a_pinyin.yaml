@@ -1,0 +1,100 @@
+# IndexTTS 2.0 方案 A：原生拼音序列映射词表（不吞音、0 <unk>、无连字符）
+# 设计原则：
+# 1. 利用 2.0 内置 checkpoints/pinyin.vocab（1,728 项带声调拼音 token），
+#    避开 bpe.model 中 22 个裸字母在中文语境下极易吞音/发歪的缺陷。
+# 2. 每一项拼音 token 均经代码校验 100% 命中 checkpoints/pinyin.vocab
+#    （注：pinyin.vocab 中无 EI1/ER1/MU1/KEI*，因此 A 使用 EI2，R 使用 A1 ER2，M 使用 AI4 MU5，K 使用 KAI4）。
+# 3. 严禁出现连字符 "-"；全大写缩写严格区分大小写并施加拉丁词边界，不误伤普通英文词。
+# 4. whitelist 中的词条保持原词不替换。
+
+whitelist:
+  - BOSS
+  - OK
+  - APP
+  - CPU
+
+terms:
+  # === A_pron 高频缩写（GTA 6 与警匪/都市）===
+  GTA6: JI4 TI4 EI2 LIU4
+  GTA5: JI4 TI4 EI2 WU3
+  GTA: JI4 TI4 EI2
+  FBI: AI4 FU5 BI4 AI4
+  FIB: AI4 FU5 AI4 BI4
+  IAA: AI4 EI2 EI2
+  ATM: EI2 TI4 AI4 MU5
+  GPS: JI4 PI4 AI4 SI1
+  DJ: DI4 JIE1
+  RPG: A1 ER2 PI4 JI4
+  DNA: DI4 EN1 EI2
+  VIP: WEI2 AI4 PI4
+  LSPD: AI4 ER5 AI4 SI1 PI4 DI4
+  VCPD: WEI2 XI1 PI4 DI4
+  SUV: AI4 SI1 YOU1 WEI2
+  CEO: XI1 YI4 OU1
+  USA: YOU1 AI4 SI1 EI2
+  TV: TI4 WEI2
+  KG: KAI4 JI4
+
+  # === 通用游戏与动作/射击缩写 ===
+  NPC: EN1 PI4 XI1
+  DLC: DI4 AI4 ER5 XI1
+  FPS: AI4 FU5 PI4 AI4 SI1
+  PVP: PI4 WEI2 PI4
+  PVE: PI4 WEI2 YI4
+  HUD: EI2 QI5 YOU1 DI4
+  BGM: BI4 JI4 AI4 MU5
+  MVP: AI4 MU5 WEI2 PI4
+  AI: EI2 AI4
+  UI: YOU1 AI4
+  HP: EI2 QI5 PI4
+  MP: AI4 MU5 PI4
+  CD: XI1 DI4
+  ID: AI4 DI4
+  XP: AI4 KE5 SI1 PI4
+  KO: KAI4 OU1
+
+  # === 硬件/平台/科技缩写 ===
+  USB: YOU1 AI4 SI1 BI4
+  GPU: JI4 PI4 YOU1
+  SSD: AI4 SI1 AI4 SI1 DI4
+  PC: PI4 XI1
+  VR: WEI2 A1 ER2
+  PS5: PI4 AI4 SI1 WU3
+
+  # === A_pron 字母数字混合与特殊符号 ===
+  "C++": XI1 JIA1 JIA1
+  "C#": XI1 SHA4 PU5
+  M7: AI4 MU5 QI1
+  D10: DI4 SHI2
+  M4A1: AI4 MU5 SI4 EI2 YI1
+  AK47: EI2 KAI4 SI4 SHI2 QI1
+  MP5: AI4 MU5 PI4 WU3
+  T恤: TI4 恤
+  Y酒店: WAI4 酒店
+  3A: SAN1 EI2
+
+  # === A_pron 难读英文专名与域名 ===
+  Snapmatic:
+    zh: SI1 NA4 PU5 MA3 DI4 KE5
+    en: SI1 NA4 PU5 MA3 DI4 KE5
+    case_sensitive: false
+  SexyyRed:
+    zh: SAI4 KE5 XI1 LEI2 DE2
+    en: SAI4 KE5 XI1 LEI2 DE2
+    case_sensitive: false
+  Sexyy Red:
+    zh: SAI4 KE5 XI1 LEI2 DE2
+    en: SAI4 KE5 XI1 LEI2 DE2
+    case_sensitive: false
+  BigSexyy:
+    zh: DA4 SAI4 KE5 XI1
+    en: DA4 SAI4 KE5 XI1
+    case_sensitive: false
+  Bodega:
+    zh: BO2 DE2 JIA1
+    en: BO2 DE2 JIA1
+    case_sensitive: false
+  Slop.ai:
+    zh: SI1 LUO4 PU5 DIAN3 EI2 AI4
+    en: SI1 LUO4 PU5 DIAN3 EI2 AI4
+    case_sensitive: false

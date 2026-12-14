@@ -29,14 +29,23 @@
 
 | 档位名称 | 目标硬件 | 后端 | `use_fp16` | `s2mel_fp16` | `use_qwen_emo` | `num_beams` | `cache_size` | `recommended_workers` | `prefetch_size` | `max_batch_size` | `max_chars` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`pc_16g`** | RX 6800 XT 16GB (ROCm) | `pytorch` | `False` (FP32) | `False` | `False` | `1` | `64` | `2` | `4` | `1` | 无限制 (`None`) |
+| **`pc_16g`** | RX 6800 XT 16GB (ROCm) | `pytorch` | `False` (FP32) | `False` | `False` | `1` | `64` | `1` | `4` | `1` | 无限制 (`None`) |
 | **`handheld_8g`** | RX 7600M XT 8GB (掌机显卡坞) | `pytorch` | `True` (~6.1GB 常驻) | `True` | `False` | `1` | `16` | `1` | `2` | `1` | **`25`** |
 | **`colab_l4_trt`** | Colab L4 24GB (CUDA) | `trt` | `True` | `True` | `False` | `3` | `64` | `2` | `6` | `4` | 无限制 (`None`) |
 
 > **选型说明**
-> - `pc_16g`：RDNA2 在 `B=1` 场景下开启 FP16 反而触发算子减速，故默认保持全 FP32 并配合 `num_beams=1` 与 64 槽 LRU 缓存。
+> - `pc_16g`：RDNA2 在 `B=1` 场景下开启 FP16 反而触发算子减速，故默认保持全 FP32 并配合 `num_beams=1` 与 64 槽 LRU 缓存。Phase 2 实机压测证实单进程并发效率最优（`recommended_workers=1`）；双进程会因两份 FP32 权重叠加与显存带宽争抢导致吞吐显著倒退，进一步提速应走单进程内 `micro_batch_size=2~4` 共享权重而非多进程。
 > - `handheld_8g`：针对 8GB 显存显卡坞全链路启用 FP16（峰值约 6.1GB 常驻，无需 `lowvram_offload` 频繁换入换出），同时强制单句 `max_chars=25` 阈值校验以防止长句 KV-Cache / CFM 显存溢出。
 > - `colab_l4_trt`：面向云端 L4 24GB TensorRT 加速，开启 `num_beams=3` 与 `max_batch_size=4` 兼顾高吞吐与高质量。
+
+### Phase 2 实机基准数据（RX 6800 XT 16GB / ROCm）
+
+| 配置方案 | 并发模式 | 精度与解码配置 | 实测吞吐 | 峰值显存 | 结论 |
+| :--- | :---: | :--- | :---: | :---: | :--- |
+| **`pc_16g` 单进程（推荐）** | `1 worker` | `FP32 + num_beams=1 + 64槽缓存 + 关Qwen` | **`709 句/h`** | **`7.70 GB`** | 最优单卡吞吐，显存余量充足 |
+| 双进程并发对比 | `2 workers` | 两份独立 `FP32` 权重并发 | `541 句/h` | `15.18 GB` | 权重叠加接近满载 + 显存带宽争抢，吞吐反降 23.7% |
+
+> **结论**：`pc_16g` 档位固定 `recommended_workers=1`。后续进一步提速路线为单进程内 `micro_batch_size=2~4` 共享同一份模型权重，不采用多进程并发。
 
 ---
 
@@ -74,7 +83,7 @@
 
 ## 游戏本地化专项能力
 
-1. **前端注音与游戏术语表**：在 Stage 1 CPU 预取阶段预留文本预处理钩子，可无缝接入多音字强制注音、人名/地名/专有名词词典映射以及长台词按档位 `max_chars` 智能切分，避免专有词误读。
+1. **前端注音与游戏术语表（`successtts.frontend`）**：内置 `V2FrontendAdapter` 与两套经 `pinyin.vocab` / `bpe.model` 校验 0 `<unk>` 的内置词表（`glossary_a_pinyin.yaml` 原生拼音映射、`glossary_b_homophone.yaml` 中文稳定谐音映射）。开启 `frontend_v2=True`（或 CLI `--frontend-v2`）后，在 Stage 1 CPU 预取阶段自动执行词边界+大小写敏感术语替换、`A1`/`E4` 编号消歧、`<word|reading>` 多音字注音编译（含 `jqx+u/ü -> v` 纠偏与 2.5 CMU 音标安全降级）以及不劈开缩写的 `split_segments_safe`。
 2. **极端情绪参数优化**：原生暴露并可按句覆盖 `repetition_penalty`、`emo_alpha`、`cfg_rate`（`inference_cfg_rate`）、`num_beams`、`diffusion_steps` 与 `seed`，针对吼叫、哭泣、耳语、战斗呐喊等极端情绪抑制重复循环与破音。
 3. **评测与质检闭环**：
    - 每次合成均返回 `pre_pcm_peak_limit_v2` 限幅证据（`preclamp_peak_float`、`applied_gain`、`post_gain_peak_float`、`saved_pcm_peak_float`），支持自动化削波审计；
@@ -95,12 +104,14 @@ pip install -e ".[audio]"
 ### 2. 启动 HTTP 服务
 
 ```bash
-# PC 16GB ROCm 档位（默认端口 8300）
+# PC 16GB ROCm 档位（默认端口 8300，可选启用 v2 前端注音与内置词表）
 successtts-server \
   --profile pc_16g \
   --port 8300 \
   --model-dir /path/to/checkpoints \
-  --indextts-repo /path/to/index-tts
+  --indextts-repo /path/to/index-tts \
+  --frontend-v2 \
+  --glossary-path glossary_a_pinyin.yaml
 
 # 8GB 掌机显卡坞档位
 successtts-server \

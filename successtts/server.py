@@ -23,6 +23,7 @@ from .engine import (
     SAVE_POLICY_MAX_FLOAT_PEAK,
     SuccessTTSEngine,
 )
+from .frontend import resolve_glossary_path
 from .pipeline import AsyncDubbingPipeline, DubbingJob
 from .profiles import HardwareProfile, PROFILES, get_profile
 
@@ -87,11 +88,27 @@ def create_app(
     engine: Optional[SuccessTTSEngine] = None,
     pipeline: Optional[AsyncDubbingPipeline] = None,
     data_root: Optional[Union[str, Path]] = None,
+    frontend_v2: Optional[bool] = None,
+    glossary_path: Optional[Union[str, Path]] = None,
 ) -> FastAPI:
     """Create a FastAPI application wired to ``SuccessTTSEngine`` and ``AsyncDubbingPipeline``."""
     resolved_profile = get_profile(profile)
     base_dir = Path(data_root) if data_root is not None else Path(os.environ.get("SUCCESSTTS_DATA_ROOT", "."))
     ref_cache_dir = base_dir / "ref_cache"
+
+    frontend_v2_enabled = (
+        bool(frontend_v2)
+        if frontend_v2 is not None
+        else (bool(engine.frontend_v2) if engine is not None else False)
+    )
+    if glossary_path is not None:
+        resolved_glossary_str: Optional[str] = str(resolve_glossary_path(glossary_path))
+    elif engine is not None and engine.glossary_path is not None:
+        resolved_glossary_str = str(engine.glossary_path)
+    elif frontend_v2_enabled:
+        resolved_glossary_str = str(resolve_glossary_path(None))
+    else:
+        resolved_glossary_str = None
 
     state: Dict[str, Any] = {
         "profile": resolved_profile,
@@ -99,6 +116,8 @@ def create_app(
         "pipeline": pipeline,
         "owns_pipeline": False,
         "ref_cache_dir": ref_cache_dir,
+        "frontend_v2": frontend_v2_enabled,
+        "glossary_path": resolved_glossary_str,
     }
 
     if state["pipeline"] is None and state["engine"] is not None:
@@ -144,6 +163,8 @@ def create_app(
             "infer_v2_sha256": _infer_v2_sha256(),
             "save_policy_id": SAVE_POLICY_ID,
             "save_policy_max_float_peak": SAVE_POLICY_MAX_FLOAT_PEAK,
+            "frontend_v2": state["frontend_v2"],
+            "glossary_path": state["glossary_path"],
         }
 
     @app.post("/v1/upload_audio")
@@ -365,6 +386,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=os.environ.get("DEVICE", "") or None,
         help="Optional torch device override (e.g., cuda:0, cpu).",
     )
+    parser.add_argument(
+        "--frontend-v2",
+        action="store_true",
+        default=os.environ.get("SUCCESSTTS_FRONTEND_V2", "").strip().lower() in {"1", "true", "yes", "on"},
+        help="Enable IndexTTS 2.0 pronunciation annotation (<word|reading>) and safe glossary frontend.",
+    )
+    parser.add_argument(
+        "--glossary-path",
+        default=os.environ.get("SUCCESSTTS_GLOSSARY_PATH", "") or None,
+        help=(
+            "Glossary YAML path or built-in preset name "
+            "(glossary_a_pinyin.yaml / glossary_b_homophone.yaml; default: glossary_a_pinyin.yaml when --frontend-v2 is set)."
+        ),
+    )
+    parser.add_argument(
+        "--pinyin-vocab-path",
+        default=os.environ.get("SUCCESSTTS_PINYIN_VOCAB_PATH", "") or None,
+        help="Optional path to checkpoints/pinyin.vocab for --frontend-v2.",
+    )
     return parser
 
 
@@ -383,11 +423,21 @@ def main(argv: Optional[List[str]] = None) -> None:
         indextts_repo_dir=args.indextts_repo or None,
         device=args.device,
         lazy_load=False,
+        frontend_v2=args.frontend_v2,
+        glossary_path=args.glossary_path,
+        pinyin_vocab_path=args.pinyin_vocab_path,
     )
-    app = create_app(profile=profile, engine=engine, data_root=args.data_root)
+    app = create_app(
+        profile=profile,
+        engine=engine,
+        data_root=args.data_root,
+        frontend_v2=engine.frontend_v2,
+        glossary_path=engine.glossary_path,
+    )
     print(
         f"successTTS server starting on {args.host}:{args.port} "
-        f"(profile={profile.name}, backend={profile.backend}, device={engine.device})",
+        f"(profile={profile.name}, backend={profile.backend}, device={engine.device}, "
+        f"frontend_v2={engine.frontend_v2}, glossary={engine.glossary_path})",
         flush=True,
     )
     uvicorn.run(app, host=args.host, port=args.port, workers=1)

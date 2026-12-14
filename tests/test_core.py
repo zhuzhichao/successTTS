@@ -58,7 +58,7 @@ class TestHardwareProfiles(unittest.TestCase):
         self.assertFalse(p.use_qwen_emo)
         self.assertEqual(p.num_beams, 1)
         self.assertEqual(p.cache_size, 64)
-        self.assertEqual(p.recommended_workers, 2)
+        self.assertEqual(p.recommended_workers, 1)
         self.assertEqual(p.prefetch_size, 4)
         self.assertFalse(p.lowvram_offload)
         self.assertIsNone(p.max_chars)

@@ -13,6 +13,15 @@ from .engine import (
     encode_pcm16_wav_bytes,
     patch_cfm_solve_euler,
 )
+from .frontend import (
+    GLOSSARY_A_PINYIN_PATH,
+    GLOSSARY_B_HOMOPHONE_PATH,
+    V2FrontendAdapter,
+    apply_glossary_safe,
+    compile_pron_annotations,
+    disambiguate_code_vs_pinyin,
+    resolve_glossary_path,
+)
 from .pipeline import AsyncDubbingPipeline, DubbingJob, DubbingOutput
 from .profiles import (
     COLAB_L4_TRT_PROFILE,
@@ -47,4 +56,11 @@ __all__ = [
     "AsyncDubbingPipeline",
     "DubbingJob",
     "DubbingOutput",
+    "GLOSSARY_A_PINYIN_PATH",
+    "GLOSSARY_B_HOMOPHONE_PATH",
+    "V2FrontendAdapter",
+    "apply_glossary_safe",
+    "compile_pron_annotations",
+    "disambiguate_code_vs_pinyin",
+    "resolve_glossary_path",
 ]

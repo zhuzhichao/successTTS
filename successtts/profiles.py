@@ -18,7 +18,7 @@ class HardwareProfile:
     use_qwen_emo: bool = False
     num_beams: int = 1
     cache_size: int = 64
-    recommended_workers: int = 2
+    recommended_workers: int = 1
     prefetch_size: int = 4
     max_batch_size: int = 1
     lowvram_offload: bool = False
@@ -49,16 +49,20 @@ class HardwareProfile:
         return replace(self, **kwargs)
 
 
+# Phase 2 RX 6800 XT (16GB ROCm) 实测依据：
+# - 单进程（FP32 + num_beams=1 + 64 槽缓存 + 关 Qwen）实测吞吐 709 句/h，峰值显存 7.70 GB；
+# - 双进程并发因两份 FP32 权重叠加达 15.18 GB + 显存带宽争抢，吞吐反跌至 541 句/h；
+# - 因此推荐单进程（recommended_workers=1）；进一步提速应走单进程内 micro_batch_size=2~4 共享权重，不走多进程。
 PC_16G_PROFILE = HardwareProfile(
     name="pc_16g",
-    description="RX 6800 XT 16GB ROCm (FP32 to avoid RDNA2 B=1 FP16 slowdown)",
+    description="RX 6800 XT 16GB ROCm (single-process FP32 709 lines/h @ 7.70GB peak VRAM)",
     backend="pytorch",
     use_fp16=False,
     s2mel_fp16=False,
     use_qwen_emo=False,
     num_beams=1,
     cache_size=64,
-    recommended_workers=2,
+    recommended_workers=1,
     prefetch_size=4,
     max_batch_size=1,
     lowvram_offload=False,

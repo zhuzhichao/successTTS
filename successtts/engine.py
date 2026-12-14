@@ -16,6 +16,11 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 import numpy as np
 
+from .frontend import (
+    DEFAULT_PINYIN_VOCAB_PATH,
+    V2FrontendAdapter,
+    resolve_glossary_path,
+)
 from .profiles import HardwareProfile, get_profile
 
 SAVE_POLICY_ID = "pre_pcm_peak_limit_v2"
@@ -315,6 +320,10 @@ class SuccessTTSEngine:
         device: Optional[str] = None,
         lazy_load: bool = False,
         text_preprocessor: Optional[Callable[[str], str]] = None,
+        frontend_v2: bool = False,
+        glossary_path: Optional[Union[str, Path]] = None,
+        pinyin_vocab_path: Optional[Union[str, Path]] = None,
+        frontend_adapter: Optional[V2FrontendAdapter] = None,
     ) -> None:
         self.profile: HardwareProfile = get_profile(profile)
         self.model_dir = Path(model_dir) if model_dir is not None else None
@@ -326,6 +335,33 @@ class SuccessTTSEngine:
         self.indextts_repo_dir = Path(indextts_repo_dir) if indextts_repo_dir is not None else None
         self.device = device
         self.text_preprocessor = text_preprocessor
+
+        self.frontend_v2: bool = bool(frontend_v2 or frontend_adapter is not None)
+        self.glossary_path: Optional[Path] = (
+            resolve_glossary_path(glossary_path)
+            if self.frontend_v2 or glossary_path is not None
+            else None
+        )
+        if pinyin_vocab_path is not None:
+            self.pinyin_vocab_path: Path = Path(pinyin_vocab_path)
+        elif self.model_dir is not None and (self.model_dir / "pinyin.vocab").is_file():
+            self.pinyin_vocab_path = self.model_dir / "pinyin.vocab"
+        else:
+            self.pinyin_vocab_path = Path(DEFAULT_PINYIN_VOCAB_PATH)
+
+        if frontend_adapter is not None:
+            self.frontend_adapter: Optional[V2FrontendAdapter] = frontend_adapter
+            if self.frontend_adapter.glossary_path:
+                self.glossary_path = Path(self.frontend_adapter.glossary_path)
+        elif self.frontend_v2:
+            self.frontend_adapter = V2FrontendAdapter(
+                normalizer=None,
+                sp_model=None,
+                pinyin_vocab_path=str(self.pinyin_vocab_path),
+                glossary_path=str(self.glossary_path) if self.glossary_path is not None else None,
+            )
+        else:
+            self.frontend_adapter = None
 
         self.spk_cache = LRUTensorCache(maxsize=self.profile.cache_size)
         self.emo_cache = LRUTensorCache(maxsize=self.profile.cache_size)
@@ -372,8 +408,22 @@ class SuccessTTSEngine:
         cfm = getattr(getattr(self.model, "s2mel", None), "models", {}).get("cfm")
         patch_cfm_solve_euler(cfm)
 
+        if self.frontend_adapter is not None:
+            tok = getattr(self.model, "tokenizer", None)
+            normalizer = getattr(tok, "normalizer", None) if tok is not None else getattr(self.model, "normalizer", None)
+            sp_model = getattr(tok, "sp_model", None) if tok is not None else None
+            self.frontend_adapter.attach_model_components(normalizer=normalizer, sp_model=sp_model)
+
     def preprocess_text(self, text: str) -> str:
-        """Apply optional glossary/pronunciation hook and validate against profile limits."""
+        """Apply optional v2 pronunciation/glossary frontend and validate against profile limits."""
+        if self.frontend_adapter is not None:
+            self.profile.validate_text(text)
+            processed = self.text_preprocessor(text) if self.text_preprocessor is not None else text
+            processed = self.frontend_adapter.normalize(processed)
+            if not processed or not processed.strip():
+                raise ValueError("Preprocessed text must not be empty.")
+            return processed
+
         processed = self.text_preprocessor(text) if self.text_preprocessor is not None else text
         self.profile.validate_text(processed)
         return processed
@@ -384,14 +434,24 @@ class SuccessTTSEngine:
         spk_audio_prompt: str,
         emo_audio_prompt: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Stage-1 CPU prefetch helper: validate/normalize text and preload reference audio."""
+        """Stage-1 CPU prefetch helper: run frontend v2 normalization/glossary and preload reference audio."""
         processed_text = self.preprocess_text(text)
         spk_key = _canonical_audio_key(spk_audio_prompt)
         emo_key = _canonical_audio_key(emo_audio_prompt) if emo_audio_prompt else spk_key
         same_emo_spk = emo_key == spk_key
 
+        text_tokens: Optional[List[str]] = None
+        if self.frontend_adapter is not None and self.frontend_adapter.sp_model is not None:
+            text_tokens = self.frontend_adapter.tokenize_normalized(processed_text)
+
         prepared: Dict[str, Any] = {
             "text": processed_text,
+            "raw_text": text,
+            "frontend_v2_normalized": self.frontend_adapter is not None,
+            "frontend_warnings": (
+                list(self.frontend_adapter.last_warnings) if self.frontend_adapter is not None else []
+            ),
+            "text_tokens": text_tokens,
             "spk_key": spk_key,
             "emo_key": emo_key,
             "same_emo_spk": same_emo_spk,
@@ -543,10 +603,24 @@ class SuccessTTSEngine:
         if reused_spk and params.emo_audio_prompt is None:
             emo_alpha = 1.0
 
-        text_tokens_list = self.model.tokenizer.tokenize(text)
-        segments = self.model.tokenizer.split_segments(
-            text_tokens_list, params.max_text_tokens_per_segment
-        )
+        if preloaded and preloaded.get("text_tokens") is not None:
+            text_tokens_list = preloaded["text_tokens"]
+        elif self.frontend_adapter is not None:
+            if preloaded and preloaded.get("frontend_v2_normalized"):
+                text_tokens_list = self.frontend_adapter.tokenize_normalized(text)
+            else:
+                text_tokens_list = self.frontend_adapter.tokenize(text)
+        else:
+            text_tokens_list = self.model.tokenizer.tokenize(text)
+
+        if self.frontend_adapter is not None:
+            segments = V2FrontendAdapter.split_segments_safe(
+                text_tokens_list, params.max_text_tokens_per_segment
+            )
+        else:
+            segments = self.model.tokenizer.split_segments(
+                text_tokens_list, params.max_text_tokens_per_segment
+            )
 
         s2mel_dtype = torch.float16 if self.profile.s2mel_fp16 else None
         gpt_dtype = self.model.dtype
