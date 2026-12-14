@@ -755,7 +755,12 @@ class SuccessTTSEngine:
                     latent = self.model.s2mel.models["gpt_layer"](latent)
                     max_valid_code = max(0, int(self.model.stop_mel_token) - 2)
                     safe_codes = codes.clamp(min=0, max=max_valid_code)
-                    s_infer = self.model.semantic_codec.quantizer.vq2emb(safe_codes.unsqueeze(1))
+                    # ResidualVQ.vq2emb expects [num_quantizers, B, T] (see residual_vq.py:151 vq[idx]).
+                    s_infer = self.model.semantic_codec.quantizer.vq2emb(safe_codes.unsqueeze(0))
+                    if int(s_infer.shape[0]) != int(safe_codes.shape[0]):
+                        raise RuntimeError(
+                            f"vq2emb batch mismatch: expected B={int(safe_codes.shape[0])}, got {tuple(s_infer.shape)}"
+                        )
                     s_infer = s_infer.transpose(1, 2) + latent
                     target_lengths = (code_lens.float() * 1.72).long()
                     cond = self.model.s2mel.models["length_regulator"](
@@ -1330,7 +1335,12 @@ class SuccessTTSEngine:
                     latent = self.model.s2mel.models["gpt_layer"](latent)
                     max_valid_code = max(0, int(self.model.stop_mel_token) - 2)
                     safe_codes = codes.clamp(min=0, max=max_valid_code)
-                    s_infer = self.model.semantic_codec.quantizer.vq2emb(safe_codes.unsqueeze(1))
+                    # ResidualVQ.vq2emb expects [num_quantizers, B, T] (see residual_vq.py:151 vq[idx]).
+                    s_infer = self.model.semantic_codec.quantizer.vq2emb(safe_codes.unsqueeze(0))
+                    if int(s_infer.shape[0]) != int(safe_codes.shape[0]):
+                        raise RuntimeError(
+                            f"vq2emb batch mismatch: expected B={int(safe_codes.shape[0])}, got {tuple(s_infer.shape)}"
+                        )
                     s_infer = s_infer.transpose(1, 2) + latent
                     target_lengths = (code_lens.float() * 1.72).long()
 
@@ -1423,7 +1433,13 @@ class SuccessTTSEngine:
             evidences_out.clear()
         results: List[Tuple[List[np.ndarray], Dict[str, float]]] = []
         for utt_idx in range(num_utts):
-            segs = [seg for seg in utt_outputs[utt_idx] if seg is not None]
+            raw_segs = utt_outputs[utt_idx]
+            if any(seg is None for seg in raw_segs):
+                missing_idx = [i for i, seg in enumerate(raw_segs) if seg is None]
+                raise RuntimeError(
+                    f"Utterance {utt_idx} missing synthesized segments {missing_idx} (expected {len(raw_segs)})."
+                )
+            segs = [seg for seg in raw_segs if seg is not None]
             results.append((segs, dict(per_utt_timings)))
             if evidences_out is not None:
                 meta = utt_batch_meta[utt_idx]

@@ -339,7 +339,9 @@ class TestEngineSynthesizeBatchMock(unittest.TestCase):
 
         class MockQuantizer:
             def vq2emb(self, codes_3d):
-                bsz, _, t_len = codes_3d.shape
+                # Mirror real ResidualVQ.vq2emb layout: [num_quantizers=1, B, T]
+                num_q, bsz, t_len = codes_3d.shape
+                assert num_q == 1, f"Expected [1, B, T], got {tuple(codes_3d.shape)}"
                 return torch.ones((bsz, 16, t_len), device=codes_3d.device)
 
         class MockSemanticCodec:
