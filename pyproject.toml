@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "successtts"
+version = "0.1.0"
+description = "High-performance IndexTTS 2.0 derivative dubbing engine for game localization"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [
+    { name = "successTTS Contributors" },
+]
+keywords = ["tts", "indextts", "game-localization", "dubbing", "rocm", "cuda", "fastapi"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+dependencies = [
+    "numpy>=1.24",
+    "fastapi>=0.109",
+    "uvicorn>=0.27",
+    "pydantic>=2.5",
+]
+
+[project.optional-dependencies]
+audio = [
+    "soundfile>=0.12",
+    "librosa>=0.10",
+]
+dev = [
+    "httpx>=0.26",
+    "pytest>=8.0",
+]
+
+[project.scripts]
+successtts-server = "successtts.server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["successtts*"]

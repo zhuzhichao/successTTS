@@ -1,0 +1,44 @@
+# Model weights & checkpoints (never commit weights)
+checkpoints/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+*.engine
+*.plan
+
+# Generated audio & runtime artifacts
+*.wav
+*.flac
+*.mp3
+*.ogg
+runs/
+runtime/
+ref_cache/
+
+# GPU core dumps (ROCm / CUDA)
+gpucore.*
+core.*
+
+# Python environments & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
