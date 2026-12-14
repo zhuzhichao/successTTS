@@ -786,14 +786,15 @@ class TestFinalP0GateAdditions(unittest.TestCase):
             )
             self.assertEqual(eng2.pinyin_vocab_path, model_vocab)
 
-            # Case 3: neither exists -> engine.pinyin_vocab_path is None (falls back to DEFAULT_PINYIN_VOCAB_PATH)
-            eng3 = SuccessTTSEngine(
-                profile="pc_16g",
-                model_dir=root / "empty_model",
-                indextts_repo_dir=root / "empty_repo",
-                lazy_load=True,
-                frontend_v2=False,
-            )
+            # Case 3: neither exists and no installed indextts package -> engine.pinyin_vocab_path is None
+            with unittest.mock.patch("importlib.util.find_spec", return_value=None):
+                eng3 = SuccessTTSEngine(
+                    profile="pc_16g",
+                    model_dir=root / "empty_model",
+                    indextts_repo_dir=root / "empty_repo",
+                    lazy_load=True,
+                    frontend_v2=False,
+                )
             self.assertIsNone(eng3.pinyin_vocab_path)
 
 

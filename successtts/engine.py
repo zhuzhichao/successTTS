@@ -431,15 +431,8 @@ class SuccessTTSEngine:
         )
         if pinyin_vocab_path is not None:
             self.pinyin_vocab_path: Optional[Path] = Path(pinyin_vocab_path)
-        elif self.model_dir is not None and (self.model_dir / "pinyin.vocab").is_file():
-            self.pinyin_vocab_path = self.model_dir / "pinyin.vocab"
-        elif (
-            self.indextts_repo_dir is not None
-            and (self.indextts_repo_dir / "checkpoints" / "pinyin.vocab").is_file()
-        ):
-            self.pinyin_vocab_path = self.indextts_repo_dir / "checkpoints" / "pinyin.vocab"
         else:
-            self.pinyin_vocab_path = None
+            self.pinyin_vocab_path = self._resolve_pinyin_vocab_path()
 
         if frontend_adapter is not None:
             self.frontend_adapter: Optional[V2FrontendAdapter] = frontend_adapter
@@ -462,6 +455,27 @@ class SuccessTTSEngine:
 
         if not lazy_load:
             self.load()
+
+    def _resolve_pinyin_vocab_path(self) -> Optional[Path]:
+        candidates: List[Path] = []
+        if self.model_dir is not None:
+            candidates.append(self.model_dir / "pinyin.vocab")
+        if self.indextts_repo_dir is not None:
+            candidates.append(self.indextts_repo_dir / "checkpoints" / "pinyin.vocab")
+        try:
+            import importlib.util
+
+            spec = importlib.util.find_spec("indextts")
+            if spec is not None and spec.origin:
+                repo_root = Path(spec.origin).resolve().parent.parent
+                candidates.append(repo_root / "checkpoints" / "pinyin.vocab")
+                candidates.append(repo_root / "indextts" / "utils" / "front" / "pinyin.vocab")
+        except Exception:
+            pass
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return None
 
     def _compute_infer_v2_sha256(self) -> str:
         if self.indextts_repo_dir is None:
