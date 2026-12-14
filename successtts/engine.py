@@ -399,7 +399,8 @@ class SuccessTTSEngine:
         )
         self.device = getattr(self.model, "device", self.device)
 
-        cfm = getattr(getattr(self.model, "s2mel", None), "models", {}).get("cfm")
+        s2mel_models = getattr(getattr(self.model, "s2mel", None), "models", None)
+        cfm = s2mel_models["cfm"] if (s2mel_models is not None and "cfm" in s2mel_models) else None
         patch_cfm_solve_euler(cfm)
 
         if self.frontend_adapter is not None:
@@ -689,7 +690,9 @@ class SuccessTTSEngine:
                 m2 = time.perf_counter()
                 with torch.amp.autocast(dev_type, enabled=s2mel_dtype is not None, dtype=s2mel_dtype):
                     latent = self.model.s2mel.models["gpt_layer"](latent)
-                    s_infer = self.model.semantic_codec.quantizer.vq2emb(codes.unsqueeze(1))
+                    max_valid_code = max(0, int(self.model.stop_mel_token) - 2)
+                    safe_codes = codes.clamp(min=0, max=max_valid_code)
+                    s_infer = self.model.semantic_codec.quantizer.vq2emb(safe_codes.unsqueeze(1))
                     s_infer = s_infer.transpose(1, 2) + latent
                     target_lengths = (code_lens * 1.72).long()
                     cond = self.model.s2mel.models["length_regulator"](
@@ -1113,7 +1116,9 @@ class SuccessTTSEngine:
                 m2 = time.perf_counter()
                 with torch.amp.autocast(dev_type, enabled=s2mel_dtype is not None, dtype=s2mel_dtype):
                     latent = self.model.s2mel.models["gpt_layer"](latent)
-                    s_infer = self.model.semantic_codec.quantizer.vq2emb(codes.unsqueeze(1))
+                    max_valid_code = max(0, int(self.model.stop_mel_token) - 2)
+                    safe_codes = codes.clamp(min=0, max=max_valid_code)
+                    s_infer = self.model.semantic_codec.quantizer.vq2emb(safe_codes.unsqueeze(1))
                     s_infer = s_infer.transpose(1, 2) + latent
                     target_lengths = (code_lens.float() * 1.72).long().clamp(min=1)
 

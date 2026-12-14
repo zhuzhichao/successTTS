@@ -261,7 +261,13 @@ def extract_code_lengths(codes: Any, stop_mel_token: int) -> Tuple[Any, Any]:
         if code_len > max_code_len:
             max_code_len = code_len
 
-    trimmed = codes[:, :max_code_len]
+    trimmed = codes[:, :max_code_len].clone()
+    for b, code_len in enumerate(code_lens_list):
+        if code_len < max_code_len:
+            # Zero out trailing stop_mel_token (e.g. 8193) past each sample's valid length;
+            # semantic_codec.quantizer.vq2emb only has 8192 entries (0..8191), so leaving
+            # stop_mel_token in shorter batch rows causes an out-of-bounds GPU lookup (HSA exception).
+            trimmed[b, code_len:] = 0
     code_lens = torch.tensor(code_lens_list, dtype=torch.long, device=codes.device)
     return trimmed, code_lens
 
