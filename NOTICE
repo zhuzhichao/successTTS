@@ -1,0 +1,20 @@
+successTTS — Third-Party Notices & Upstream Attribution
+
+1. Upstream Project
+   successTTS is an independent engineering wrapper and inference acceleration
+   layer built to work with Bilibili's IndexTTS 2.0 ("Index-TTS").
+   Upstream repository: https://github.com/index-tts/index-tts
+
+2. Non-Endorsement Notice (Bilibili License Clause 4.1(a))
+   This project (successTTS) is an independent third-party project and is NOT
+   affiliated with, endorsed by, sponsored by, or officially supported by
+   Bilibili Inc. or the Bilibili Index Team.
+
+3. Model Weights & Upstream Code
+   - This repository does NOT distribute any IndexTTS model weights,
+     checkpoints, or game voice assets. Users must obtain IndexTTS 2.0 model
+     weights directly from official upstream channels and comply with the
+     Bilibili IndexTTS License (see LICENSE, LICENSE_ZH.txt, and DISCLAIMER).
+   - Original wrapper/engineering code in this repository is licensed under
+     the MIT License (see LICENSE-MIT), subject to upstream license obligations
+     where applicable.

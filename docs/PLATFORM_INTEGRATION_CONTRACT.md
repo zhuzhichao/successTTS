@@ -1,6 +1,6 @@
 # successTTS Platform Integration Contract (`engine_mode="successtts"`)
 
-Target integration point: `/var/mnt/games2/dubbing/code/platform/dub/synth/batch_worker.py` (`load_engine(job)` + `audio_program_hash(...)` + `run_synth(...)`).
+Target integration point: `platform/dub/synth/batch_worker.py` (`load_engine(job)` + `audio_program_hash(...)` + `run_synth(...)`).
 
 ---
 

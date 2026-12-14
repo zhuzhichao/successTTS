@@ -173,6 +173,8 @@ python -m unittest discover -s tests -v
 
 ---
 
-## 许可证
+## 许可证与第三方声明
 
-本项目遵循原模型相同的《bilibili 模型使用许可协议》，详见 [LICENSE](./LICENSE)（英文）、[LICENSE_ZH.txt](./LICENSE_ZH.txt)（中文）及 [DISCLAIMER](./DISCLAIMER)。
+- **原创工程封装代码**：本仓库内新增的微批调度、前端注音适配器、HTTP 服务、评测脚本与测试代码采用 [MIT License](./LICENSE-MIT) 开源。
+- **上游模型与协议合规**：本项目基于 Bilibili IndexTTS 2.0 进行工程封装，**不包含任何模型权重或游戏音频资产**。使用 IndexTTS 2.0 权重及上游代码须遵守《bilibili 模型使用许可协议》，详见 [LICENSE](./LICENSE)（英文）、[LICENSE_ZH.txt](./LICENSE_ZH.txt)（中文）、[DISCLAIMER](./DISCLAIMER) 与 [NOTICE](./NOTICE)。
+- **非官方背书声明（Clause 4.1(a)）**：`successTTS` 为独立第三方社区工程项目，与哔哩哔哩（Bilibili Inc.）或 Bilibili Index Team 无关联，未获其官方背书或赞助。
