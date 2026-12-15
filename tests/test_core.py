@@ -106,7 +106,7 @@ class TestHardwareProfiles(unittest.TestCase):
     def test_unknown_profile_raises(self) -> None:
         with self.assertRaises(KeyError):
             get_profile("nonexistent_gpu")
-        self.assertEqual(set(PROFILES.keys()), {"pc_16g", "handheld_8g", "colab_l4_pytorch"})
+        self.assertEqual(set(PROFILES.keys()), {"pc_16g", "handheld_8g", "colab_l4_fp32", "colab_l4_pytorch"})
 
 
 class TestEngineUtilities(unittest.TestCase):
@@ -356,6 +356,32 @@ class TestServerModule(unittest.TestCase):
                     self.assertIn(expected, routes, f"Missing route: {expected}")
             finally:
                 pipe.shutdown(wait=True)
+
+    def test_colab_l4_fp32_profile_and_model_kwargs(self):
+        from successtts.engine import SuccessTTSEngine
+        from successtts.profiles import get_profile
+
+        prof = get_profile("colab_l4_fp32")
+        self.assertFalse(prof.use_fp16)
+        self.assertFalse(prof.s2mel_fp16)
+        self.assertEqual(prof.micro_batch_size, 4)
+
+        aux = {"w2v_bert": "/tmp/w2v", "bigvgan": "/tmp/bigvgan"}
+        eng = SuccessTTSEngine(
+            profile="handheld_8g",
+            lazy_load=True,
+            model_kwargs={"aux_paths": aux},
+        )
+        self.assertEqual(eng.model_kwargs, {"aux_paths": aux})
+        self.assertTrue(eng.actual_use_fp16)
+        self.assertTrue(eng.actual_s2mel_fp16)
+
+        with self.assertRaises(ValueError):
+            SuccessTTSEngine(
+                profile="pc_16g",
+                lazy_load=True,
+                model_kwargs={"use_fp16": True},
+            )
 
 
 if __name__ == "__main__":

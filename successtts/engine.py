@@ -463,6 +463,7 @@ class SuccessTTSEngine:
         glossary_path: Optional[Union[str, Path]] = None,
         pinyin_vocab_path: Optional[Union[str, Path]] = None,
         frontend_adapter: Optional[V2FrontendAdapter] = None,
+        model_kwargs: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.profile: HardwareProfile = get_profile(profile)
         self.model_dir = Path(model_dir) if model_dir is not None else None
@@ -474,6 +475,22 @@ class SuccessTTSEngine:
         self.indextts_repo_dir = Path(indextts_repo_dir) if indextts_repo_dir is not None else None
         self.device = device
         self.text_preprocessor = text_preprocessor
+        protected_keys = {
+            "cfg_path",
+            "model_dir",
+            "use_fp16",
+            "device",
+            "use_cuda_kernel",
+            "use_deepspeed",
+            "use_qwen_emo",
+        }
+        raw_kwargs = dict(model_kwargs) if model_kwargs is not None else {}
+        conflict = sorted(protected_keys.intersection(raw_kwargs))
+        if conflict:
+            raise ValueError(
+                f"model_kwargs must not override protected IndexTTS2 arguments: {', '.join(conflict)}"
+            )
+        self.model_kwargs: Dict[str, Any] = raw_kwargs
 
         self.frontend_v2: bool = bool(frontend_v2 or frontend_adapter is not None)
         self.glossary_path: Optional[Path] = (
@@ -507,6 +524,18 @@ class SuccessTTSEngine:
 
         if not lazy_load:
             self.load()
+
+    @property
+    def actual_use_fp16(self) -> bool:
+        """Effective GPT/backbone FP16 precision reported by the loaded model or profile."""
+        if self.model is not None and hasattr(self.model, "is_fp16"):
+            return bool(getattr(self.model, "is_fp16"))
+        return bool(self.profile.use_fp16)
+
+    @property
+    def actual_s2mel_fp16(self) -> bool:
+        """Effective S2Mel/CFM FP16 precision governed by the active hardware profile."""
+        return bool(self.profile.s2mel_fp16)
 
     def _resolve_pinyin_vocab_path(self) -> Optional[Path]:
         candidates: List[Path] = []
@@ -560,6 +589,7 @@ class SuccessTTSEngine:
             use_cuda_kernel=False,
             use_deepspeed=False,
             use_qwen_emo=self.profile.use_qwen_emo,
+            **self.model_kwargs,
         )
         self.device = getattr(self.model, "device", self.device)
 

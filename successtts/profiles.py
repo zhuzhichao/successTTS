@@ -91,6 +91,25 @@ HANDHELD_8G_PROFILE = HardwareProfile(
     max_chars=None,
 )
 
+# Colab L4 / G4 CUDA 纯 FP32 微批档位：零精度漂移基线，供 CUDA B=4 上线与 FP16 门禁对照。
+COLAB_L4_FP32_PROFILE = HardwareProfile(
+    name="colab_l4_fp32",
+    description=(
+        "Colab L4/G4 NVIDIA CUDA (PyTorch FP32 + num_beams=1 + micro-batch B=4; "
+        "zero-precision-drift baseline before FP16 parity gate)"
+    ),
+    backend="pytorch",
+    use_fp16=False,
+    s2mel_fp16=False,
+    use_qwen_emo=False,
+    num_beams=1,
+    cache_size=64,
+    recommended_workers=1,
+    prefetch_size=8,
+    micro_batch_size=4,
+    max_chars=None,
+)
+
 # 注：SuccessTTSEngine 当前仅执行 PyTorch 后端（FP16 + num_beams=1）；
 # Colab L4 FP16 B=4 尚未通过确定性等价门禁，默认保守采用 micro_batch_size=1；
 # 若需 TensorRT 导出与推理，请通过独立脚本 `backends/trt/` 运行。
@@ -115,6 +134,7 @@ COLAB_L4_PYTORCH_PROFILE = HardwareProfile(
 PROFILES: Dict[str, HardwareProfile] = {
     PC_16G_PROFILE.name: PC_16G_PROFILE,
     HANDHELD_8G_PROFILE.name: HANDHELD_8G_PROFILE,
+    COLAB_L4_FP32_PROFILE.name: COLAB_L4_FP32_PROFILE,
     COLAB_L4_PYTORCH_PROFILE.name: COLAB_L4_PYTORCH_PROFILE,
 }
 
