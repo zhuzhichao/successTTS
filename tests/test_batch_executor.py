@@ -446,6 +446,26 @@ class TestPrePcmPeakLimitV2Contract(unittest.TestCase):
         np.testing.assert_array_equal(pcm16, pcm16_b)
         self.assertEqual(evidence, evidence_b)
 
+    def test_should_stop_aborts_between_sub_batches(self) -> None:
+        calls = 0
+
+        def batch_fn(batch: Sequence[_DummyItem]) -> List[SynthesisResult]:
+            nonlocal calls
+            calls += 1
+            return [_make_synth_result(x.item_id) for x in batch]
+
+        items = [_DummyItem(f"it_{i}", "x" * 10) for i in range(8)]
+        executor = SyncBatchExecutor(batch_fn=batch_fn, max_batch_size=4)
+        results = executor.execute(items, should_stop=lambda: calls >= 1)
+
+        self.assertEqual(calls, 1)
+        self.assertFalse(executor.device_faulted)
+        executed = [r for r in results if r.ok]
+        skipped = [r for r in results if not r.ok]
+        self.assertEqual(len(executed), 4)
+        self.assertEqual(len(skipped), 4)
+        self.assertTrue(all(r.batch_size_used == 0 and r.error is None for r in skipped))
+
 
 if __name__ == "__main__":
     unittest.main()

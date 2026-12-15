@@ -641,6 +641,7 @@ class SyncBatchExecutor:
         *,
         length_fn: Optional[Callable[[Any], int]] = None,
         compat_key_fn: Optional[Callable[[Any], Any]] = None,
+        should_stop: Optional[Callable[[], bool]] = None,
     ) -> List[BatchItemResult]:
         """Execute a sequence of synthesis items in length-bucketed micro-batches.
 
@@ -679,6 +680,18 @@ class SyncBatchExecutor:
                 pending.clear()
                 if self.raise_on_device_fault:
                     raise err
+                break
+
+            if should_stop is not None and should_stop():
+                for orig_idx, _, _, _ in pending:
+                    results[orig_idx] = BatchItemResult(
+                        index=orig_idx,
+                        ok=False,
+                        result=None,
+                        error=None,
+                        batch_size_used=0,
+                    )
+                pending.clear()
                 break
 
             batcher: LengthBucketBatcher[Tuple[int, Any, int, int]] = LengthBucketBatcher(
