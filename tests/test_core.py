@@ -376,11 +376,29 @@ class TestServerModule(unittest.TestCase):
         self.assertTrue(eng.actual_use_fp16)
         self.assertTrue(eng.actual_s2mel_fp16)
 
+        # When a loaded model overrides use_fp16=False (e.g. MPS/CPU fallback), report actual model precision.
+        class _FakeModel:
+            def __init__(self, use_fp16):
+                self.use_fp16 = use_fp16
+
+        eng.model = _FakeModel(use_fp16=False)
+        self.assertFalse(eng.actual_use_fp16)
+        self.assertFalse(eng.actual_s2mel_fp16)
+        eng.model = _FakeModel(use_fp16=True)
+        self.assertTrue(eng.actual_use_fp16)
+        self.assertTrue(eng.actual_s2mel_fp16)
+
         with self.assertRaises(ValueError):
             SuccessTTSEngine(
                 profile="pc_16g",
                 lazy_load=True,
                 model_kwargs={"use_fp16": True},
+            )
+        with self.assertRaises(ValueError):
+            SuccessTTSEngine(
+                profile="pc_16g",
+                lazy_load=True,
+                model_kwargs={"use_accel": True},
             )
 
 

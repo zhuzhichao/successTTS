@@ -475,20 +475,12 @@ class SuccessTTSEngine:
         self.indextts_repo_dir = Path(indextts_repo_dir) if indextts_repo_dir is not None else None
         self.device = device
         self.text_preprocessor = text_preprocessor
-        protected_keys = {
-            "cfg_path",
-            "model_dir",
-            "use_fp16",
-            "device",
-            "use_cuda_kernel",
-            "use_deepspeed",
-            "use_qwen_emo",
-        }
+        allowed_model_kwargs = {"aux_paths"}
         raw_kwargs = dict(model_kwargs) if model_kwargs is not None else {}
-        conflict = sorted(protected_keys.intersection(raw_kwargs))
-        if conflict:
+        disallowed = sorted(set(raw_kwargs) - allowed_model_kwargs)
+        if disallowed:
             raise ValueError(
-                f"model_kwargs must not override protected IndexTTS2 arguments: {', '.join(conflict)}"
+                f"model_kwargs only permits {sorted(allowed_model_kwargs)}; got unsupported keys: {', '.join(disallowed)}"
             )
         self.model_kwargs: Dict[str, Any] = raw_kwargs
 
@@ -528,13 +520,19 @@ class SuccessTTSEngine:
     @property
     def actual_use_fp16(self) -> bool:
         """Effective GPT/backbone FP16 precision reported by the loaded model or profile."""
-        if self.model is not None and hasattr(self.model, "is_fp16"):
-            return bool(getattr(self.model, "is_fp16"))
+        if self.model is not None:
+            if hasattr(self.model, "use_fp16"):
+                return bool(getattr(self.model, "use_fp16"))
+            if hasattr(self.model, "dtype"):
+                dtype = getattr(self.model, "dtype")
+                return str(dtype).endswith("float16")
         return bool(self.profile.use_fp16)
 
     @property
     def actual_s2mel_fp16(self) -> bool:
-        """Effective S2Mel/CFM FP16 precision governed by the active hardware profile."""
+        """Effective S2Mel/CFM FP16 precision governed by the active hardware profile and model."""
+        if self.model is not None and not self.actual_use_fp16:
+            return False
         return bool(self.profile.s2mel_fp16)
 
     def _resolve_pinyin_vocab_path(self) -> Optional[Path]:
