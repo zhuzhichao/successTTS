@@ -23,29 +23,45 @@
 
 ---
 
-## 三端硬件档位（`HardwareProfile`）
+## 四端硬件档位（`HardwareProfile`）
 
-通过 `--profile` 或 `successtts.get_profile()` 一键切换三套实测调优的硬件预设：
+通过 `--profile` 或 `successtts.get_profile()` 一键切换四套实测调优的硬件预设：
 
 | 档位名称 | 目标硬件 | 后端 | `use_fp16` | `s2mel_fp16` | `use_qwen_emo` | `num_beams` | `cache_size` | `recommended_workers` | `prefetch_size` | `micro_batch_size` | `max_chars` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`pc_16g`** | RX 6800 XT 16GB (ROCm) | `pytorch` | `False` (FP32) | `False` | `False` | `1` | `64` | `1` | `8` | `4` | 无限制 (`None`) |
-| **`handheld_8g`** | RX 7600M XT 8GB (掌机显卡坞) | `pytorch` | `True` (~6.1GB 常驻) | `True` | `False` | `1` | `16` | `1` | `2` | `1` | 无限制 (`None`) |
-| **`colab_l4_pytorch`** | Colab L4 24GB (CUDA) | `pytorch` | `True` | `True` | `False` | `1` | `64` | `1` | `8` | `4` | 无限制 (`None`) |
+| **`handheld_8g`** | RX 7600M XT 8GB (掌机显卡坞) | `pytorch` | `True` (~6.5GB 峰值) | `True` | `False` | `1` | `16` | `1` | `2` | `2`（动态退避） | 无限制 (`None`) |
+| **`colab_l4_fp32`** | Colab L4 24GB / G4 96GB (CUDA) | `pytorch` | `False` (FP32) | `False` | `False` | `1` | `64` | `1`（G4 可多进程） | `8` | `4` | 无限制 (`None`) |
+| **`colab_l4_pytorch`** | Colab L4 24GB (CUDA FP16 实验档) | `pytorch` | `True` | `True` | `False` | `1` | `64` | `1` | `8` | `4` | 无限制 (`None`) |
 
 > **选型说明**
-> - `pc_16g`：RDNA2 在 `B=1` 场景下开启 FP16 反而触发算子减速，故默认保持全 FP32 并配合 `num_beams=1`、64 槽 LRU 缓存与单进程微批 `micro_batch_size=4`。已在 48 句全集上通过四重确定性等价门禁（48/48 贪心离散语音码 100.0% 一致、GPT latent 余弦 `1.000000` / `max_abs_diff=4.63e-5`、CFM Mel 余弦 `0.999959`、时长差 `0.0000s`、Whisper 逐字一致 0 串音）及 5 轮 240 句长稳验证。注意：在 `do_sample=True` 随机采样模式下，`B>1` 与 `B=1` 的随机路径不同（回执中标记为 `"batch_best_effort"`）；需要单句按种子严格复现时请传 `strict_deterministic=True`（强制走 `B=1`）。
-> - `handheld_8g`：针对 8GB 显存显卡坞全链路启用 FP16（峰值约 6.1GB 常驻）。取消 25 字硬切限制（`max_chars=None`），改由平台调度优先派发短句；若长句触发显存不足，引擎抛出专门异常 `SuccessTTSOOMError`，供调度平台自动退回 PC 节点重跑。
-> - `colab_l4_pytorch`：面向云端 L4 24GB CUDA，当前 `SuccessTTSEngine` 统一走 PyTorch FP16 + `num_beams=1` + `micro_batch_size=4`；如需 TensorRT 导出与独立推理，请通过 `backends/trt/` 独立脚本运行。
+> - `pc_16g`：RDNA2 开启 FP16 反而触发算子减速，故保持全 FP32 并配合 `num_beams=1`、64 槽 LRU 缓存与单进程微批 `micro_batch_size=4`（配长度分桶窗口 `W=24`）。已在 48 句全集上通过四重确定性等价门禁（48/48 贪心离散语音码 100.0% 一致、GPT latent 余弦 `1.000000` / `max_abs_diff=4.63e-5`、CFM Mel 余弦 `0.999959`、时长差 `0.0000s`、Whisper 逐字一致 0 串音）及 5 轮 240 句长稳验证。注意：在 `do_sample=True` 随机采样模式下，`B>1` 与 `B=1` 的随机路径不同（回执中标记为 `"batch_best_effort"`）；需要单句按种子严格复现时请传 `strict_deterministic=True`（强制走 `B=1`）。
+> - `handheld_8g`：针对 8GB 显存显卡坞全链路启用 FP16（`use_fp16=True` + `s2mel_fp16=True`，峰值约 `6.5–6.7 GB`），配合 `SyncBatchExecutor` 显存不足自动降批退避（`B=2 -> 1 -> 2`，0 崩溃、0 丢句）；若极端长句仍触及显存上限，引擎抛出 `SuccessTTSOOMError` 供调度平台退回 PC 节点重跑。
+> - `colab_l4_fp32`：面向云端 NVIDIA CUDA（L4 24GB / RTX PRO 6000 Blackwell G4 96GB）的生产纯 FP32 微批档位，保证跨 ROCm/CUDA 全精度对齐；L4 24GB 推荐单进程 `workers=1`（峰值 `16.3 GB`，留足 `6.56 GB` 余量），G4 96GB 支持多进程真并发（实测 `workers=4` 峰值仅 `37.8 / 95.6 GB`）。
 
 ### 运行模式与并发安全说明
 
 - **高吞吐批量模式 vs 精确重做模式**：
-  - **高吞吐批量模式（`B>1`）**：通过 `--micro-batch-size 2/4` 或 `AsyncDubbingPipeline(micro_batch_size=4)` 启用，面向大批量配音初稿生成。受异构长度 batching 与并行调度影响，采样路径在 `save_evidence["reproducibility_level"]` 中标记为 `"batch_best_effort"`。
-  - **精确重做模式（`strict_deterministic=True` / `B=1`）**：面向审校返修、单句复现与等价排查。在 `SynthesisParams` / `DubbingJob` / `/v3/synthesize` / `/v4/batch` 中设置 `strict_deterministic=True`（或使用默认 `B=1` 固定 `seed`），引擎强制走单句隔离路径，并在 `save_evidence["reproducibility_level"]` 中标记为 `"strict_single"`；同时支持 `export_codes=True` 导出离散语音码与 `injected_codes` 注入码做逐阶段定位。
+  - **高吞吐批量模式（`B>1`）**：通过 `--micro-batch-size 2/4`、`SyncBatchExecutor`（支持长度分桶、OOM 自动降批与 `should_stop` 批间响应）或 `AsyncDubbingPipeline(micro_batch_size=4)` 启用，面向大批量配音生成。受异构长度 batching 影响，采样路径在 `save_evidence["reproducibility_level"]` 中标记为 `"batch_best_effort"`。
+  - **精确重做模式（`strict_deterministic=True` / `B=1`）**：面向审校返修、单句复现与等价排查。设置 `strict_deterministic=True`（或使用 `B=1` 固定 `seed`）时，引擎强制走单句隔离路径，并在 `save_evidence["reproducibility_level"]` 中标记为 `"strict_single"`；同时支持 `export_codes=True` / `injected_codes` 逐阶段核对。
 - **线程安全约定**：`SuccessTTSEngine` 实例为**单线程持有（非线程安全）**，内部包含可变 LRU 缓存与单卡上下文，严禁在多个线程间直接并发调用同一个 `SuccessTTSEngine`。多线程或 HTTP 服务并发场景请统一经由 `AsyncDubbingPipeline`（Stage 2 独占单 GPU 线程）调度。
 
-### 实机基准数据（RX 6800 XT 16GB / ROCm 6.4，48 句黄金评测集，纯 FP32）
+### 多硬件实机基准数据（真实覆盖 4 档 AMD ROCm / NVIDIA CUDA 显卡）
+
+#### 1. 四档硬件跨平台效率与质量总览（48 句黄金评测集 / 真实台词对照）
+
+| 硬件平台 | 后端与精度 | 基线（现役 IndexTTS 2.0） | successTTS 生产配置 | successTTS 实测吞吐 | 相对提速 | 实测峰值显存 | 跨设备质量与稳定性实测 |
+| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :--- |
+| **PC: AMD RX 6800 XT 16GB** | ROCm 6.4 / **FP32** | 48 句基线 `633.2 句/h`<br>100 句真实台词影子对照基线 | `pc_16g`<br>`1 worker`, `B=4, W=24` | 48 句单轮 **`1,033.3 句/h`**<br>240 句长稳 **`946.1 句/h`**<br>100 句真实台词 **`1.36×`** | **`+45.2%` ~ `+63.2%`**<br>（真实台词 **`1.36×`**） | **`9.34 / 16 GB`**<br>（5 轮零泄漏） | 48/48 贪心语音码 100% 一致；100 句真实台词回读通过率反超现役 2.0；0 串音 |
+| **掌机显卡坞: AMD RX 7600M XT 8GB** | ROCm / **双路 FP16** | 8GB 显存原版 FP32 易 OOM | `handheld_8g`<br>`1 worker`, `B=2, W=12` | 正式工人 **`482.7 句/h`**<br>独立贪心 **`569.8 句/h`**（较 `B=1` `+13.7%`） | 8GB 满血可用<br>（`B=2` 较 `B=1` **`+13.7%`**） | **`6.54–6.71 / 8 GB`**<br>（实测 OOM 自动退避 `2→1→2`） | `C_control 11/12` 持平 PC；贪心 26/48 语音码逐位一致；采样对 PC 声纹均值 **`0.8969`**；0 崩溃 |
+| **云端: NVIDIA L4 24GB (Colab)** | CUDA 12.8 / **FP32** | 双工人 2.0 约 `550–670 句/h` | `colab_l4_fp32`<br>`1 worker`, `B=4, W=24` | 稳态 **`908–919 句/h`** | **`1.36× – 1.65×`**<br>（单进程反超旧双进程） | **`16.3 / 22.5 GB`**<br>（余量 `6.56 GB`，0 OOM） | `C_control 12/12 (100%)`；`vs_ref 0.6702`；`vs_pc 0.8794`；`RMS -15.45 dBFS`；`max_peak 0.8899` |
+| **云端: NVIDIA RTX PRO 6000 Blackwell 96GB (Colab G4)** | CUDA 12.8 / **FP32** | — | `colab_l4_fp32`<br>**`4 workers` 真并发**, `B=4, W=24` | 48 句小包 **`4,187.1 句/h`**<br>（4 PID 并发，GPU `92–99%`） | **4 路真并发**<br>（较 L4 单卡 **`~4.6×`**） | **`37.8 / 95.6 GB`**<br>（余量 **`~58.7 GB`**，0 OOM） | `ALL 31/48`（`C_control 11/12`）；`vs_ref 0.6622`；对 L4 声纹中位 **`0.9999`**；4 进程停池释放 `4.17s` |
+
+> **口径说明**：
+> - 上述所有吞吐均为剔除首次模型加载后的稳态合成吞吐（`done / busy_s * 3600`，多进程并发按 `max(worker_busy_s)` 折算，并通过 `nvidia-smi --query-compute-apps` 独立 PID 与各路时间戳重叠实锤真并发）。
+> - `max_peak` 全平台统一由 `pre_pcm_peak_limit_v2` 严格控制在 `0.889862 <= 0.89`，零削波失真。
+
+#### 2. 单卡微批演进明细（RX 6800 XT 16GB / ROCm 6.4，48 句黄金评测集，纯 FP32）
 
 | 配置方案 | 并发模式 | 精度与解码配置 | 实测吞吐 | 峰值显存 | 结论 |
 | :--- | :---: | :--- | :---: | :---: | :--- |
@@ -53,9 +69,9 @@
 | **`pc_16g` 单进程 B=1** | `1 worker` | `FP32 + num_beams=1 + 64槽缓存 + 关Qwen` | `711.5 句/h` | `7.54 GB` | 同配置单句基线 |
 | **`pc_16g` 单进程 B=2** | `1 worker` | `FP32 + Micro-Batching B=2` | `888.7 句/h`（较同配置 B=1 `+24.9%`） | `8.13 GB` | 低显存裕量折中档 |
 | **`pc_16g` 单进程 B=4（默认）** | `1 worker` | `FP32 + Micro-Batching B=4` | 单轮 `1,033.3 句/h`（`+45.2%`）；5 轮 240 句持续 `946.1 句/h`（`+33.0%`，各轮 `841–1,014`） | `9.34 GB`（5 轮零泄漏） | 48 句全集确定性等价 100% 通过 + 48 句不重复样本回读 0 串音、5 轮时长逐轮一致 |
-| 双进程并发对比 | `2 workers` | 两份独立 `FP32` 权重并发 | `541 句/h` | `15.18 GB` | 权重叠加接近满载 + 显存带宽争抢，吞吐反降（已淘汰） |
+| 双进程并发对比 | `2 workers` | 两份独立 `FP32` 权重并发 | `541 句/h` | `15.18 GB` | 16GB 卡权重叠加接近满载 + 显存带宽争抢，吞吐反降（已淘汰） |
 
-> **结论**：`pc_16g` 档位固定 `recommended_workers=1`，走单进程内 `micro_batch_size` 共享同一份模型权重，不采用多进程并发。
+> **多进程并发选型结论**：显存 `≤24 GB` 显卡（RX 6800 XT / RX 7600M XT / L4）固定单进程内做 `Micro-Batching` 共享同一份权重，避免双权重争抢显存与带宽；`96 GB` 大显存数据中心卡（Blackwell G4）在单进程 `B=4` 基础上叠加多进程真并发（`workers=4`，峰值仅占 39.5% 显存），即可实现 `4,000+ 句/h` 的单卡产能。
 
 ---
 
