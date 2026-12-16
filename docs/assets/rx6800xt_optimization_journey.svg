@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="600" viewBox="0 0 1000 600" role="img" aria-labelledby="t d">
+<title id="t">successTTS 在 AMD Radeon RX 6800 XT 上的优化演进</title><desc id="d">48 句评测集稳态耗时 272.9 s → 167.2 s；100 句真实台词 GPU 稳态耗时 506.7 s → 371.3 s。</desc>
+<rect x="0.5" y="0.5" width="999" height="599" rx="16" fill="#ffffff" stroke="#d0d7de"/>
+<g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, &quot;PingFang SC&quot;, &quot;Noto Sans CJK SC&quot;, &quot;Microsoft YaHei&quot;, sans-serif" fill="#1f2328">
+<text x="32" y="46" font-size="20" fill="#1f2328" font-weight="700" text-anchor="start">AMD Radeon RX 6800 XT（16 GB · ROCm 6.4 · FP32）单卡优化演进</text>
+<text x="32" y="72" font-size="12.5" fill="#59636e" font-weight="400" text-anchor="start">同一张卡、同一批台词，比较墙钟耗时（秒，越短越好）· 右侧为实时倍数 xRT 与峰值显存</text>
+<text x="32" y="112" font-size="15" fill="#1f2328" font-weight="700" text-anchor="start">A · 48 句多场景评测集（总音频约 199.4 秒）</text>
+<text x="804" y="112" font-size="12" fill="#59636e" font-weight="600" text-anchor="start">xRT · RTF</text>
+<text x="900" y="112" font-size="12" fill="#59636e" font-weight="600" text-anchor="start">峰值显存</text>
+<text x="32" y="147" font-size="14" fill="#1f2328" font-weight="600" text-anchor="start">上游 IndexTTS 2.0</text>
+<text x="32" y="165" font-size="12" fill="#59636e" font-weight="400" text-anchor="start">num_beams=3 · 单槽缓存</text>
+<rect x="300" y="136" width="373.0" height="26" rx="4" fill="#a3acb9"/>
+<text x="680.9633333333334" y="154" font-size="13.5" fill="#1f2328" font-weight="500" text-anchor="start">272.9 s</text>
+<text x="804" y="154" font-size="13.5" fill="#1f2328" font-weight="500" text-anchor="start">0.73× <tspan fill="#59636e" font-size="12">· 1.369</tspan></text>
+<text x="900" y="154" font-size="13" fill="#1f2328" font-weight="400" text-anchor="start">9.74 GB</text>
+<text x="32" y="197" font-size="14" fill="#1f2328" font-weight="600" text-anchor="start">successTTS B=1</text>
+<text x="32" y="215" font-size="12" fill="#59636e" font-weight="400" text-anchor="start">num_beams=1 · 64 槽 LRU 缓存</text>
+<rect x="300" y="186" width="332.0" height="26" rx="4" fill="#93b4f5"/>
+<text x="639.9633333333334" y="204" font-size="13.5" fill="#1f2328" font-weight="500" text-anchor="start">242.9 s</text>
+<text x="804" y="204" font-size="13.5" fill="#1f2328" font-weight="500" text-anchor="start">0.82× <tspan fill="#59636e" font-size="12">· 1.218</tspan></text>
+<text x="900" y="204" font-size="13" fill="#1f2328" font-weight="400" text-anchor="start">7.54 GB</text>
+<text x="32" y="247" font-size="14" fill="#1f2328" font-weight="600" text-anchor="start">successTTS B=2</text>
+<text x="32" y="265" font-size="12" fill="#59636e" font-weight="400" text-anchor="start">微批 Micro-Batching</text>
+<rect x="300" y="236" width="265.7" height="26" rx="4" fill="#5b8def"/>
+<text x="573.6800000000001" y="254" font-size="13.5" fill="#1f2328" font-weight="500" text-anchor="start">194.4 s</text>
+<text x="804" y="254" font-size="13.5" fill="#1f2328" font-weight="500" text-anchor="start">1.03× <tspan fill="#59636e" font-size="12">· 0.975</tspan></text>
+<text x="900" y="254" font-size="13" fill="#1f2328" font-weight="400" text-anchor="start">8.13 GB</text>
+<text x="32" y="297" font-size="14" fill="#1f2328" font-weight="600" text-anchor="start">successTTS B=4 W=24</text>
+<text x="32" y="315" font-size="12" fill="#59636e" font-weight="400" text-anchor="start">微批 + 长度分桶（默认）</text>
+<rect x="300" y="286" width="228.5" height="26" rx="4" fill="#2563eb"/>
+<text x="536.5066666666667" y="304" font-size="13.5" fill="#1f2328" font-weight="700" text-anchor="start">167.2 s</text>
+<text x="804" y="304" font-size="13.5" fill="#1f2328" font-weight="700" text-anchor="start">1.19× <tspan fill="#59636e" font-size="12">· 0.839</tspan></text>
+<text x="900" y="304" font-size="13" fill="#1f2328" font-weight="400" text-anchor="start">9.34 GB</text>
+<text x="32" y="348" font-size="12.5" fill="#15803d" font-weight="600" text-anchor="start">→ 稳态耗时 272.9 s → 167.2 s，实时倍数 0.73× → 1.19×（+63%）；48/48 贪心语音码逐位一致，CFM Mel 余弦 0.999959，0 串音。</text>
+<line x1="32" y1="374" x2="968" y2="374" stroke="#e6e9ee"/>
+<text x="32" y="408" font-size="15" fill="#1f2328" font-weight="700" text-anchor="start">B · 100 句真实长短台词端到端对照（均长约 3.65 秒/句）</text>
+<text x="804" y="408" font-size="12" fill="#59636e" font-weight="600" text-anchor="start">xRT · RTF</text>
+<text x="900" y="408" font-size="12" fill="#59636e" font-weight="600" text-anchor="start">每小时产出</text>
+<text x="32" y="443" font-size="14" fill="#1f2328" font-weight="600" text-anchor="start">优化前：上游 IndexTTS 2.0</text>
+<text x="32" y="461" font-size="12" fill="#59636e" font-weight="400" text-anchor="start">产出 359.86 s 音频</text>
+<rect x="300" y="432" width="399.5" height="28" rx="4" fill="#a3acb9"/>
+<text x="707.5213461538461" y="451" font-size="13.5" fill="#1f2328" font-weight="500" text-anchor="start">506.7 s</text>
+<text x="804" y="451" font-size="13.5" fill="#1f2328" font-weight="500" text-anchor="start">0.71× <tspan fill="#59636e" font-size="12">· 1.408</tspan></text>
+<text x="900" y="451" font-size="13" fill="#1f2328" font-weight="400" text-anchor="start">42.6 分钟/h</text>
+<text x="32" y="497" font-size="14" fill="#1f2328" font-weight="600" text-anchor="start">优化后：successTTS</text>
+<text x="32" y="515" font-size="12" fill="#59636e" font-weight="400" text-anchor="start">B=4 W=24 · 产出 370.18 s 音频</text>
+<rect x="300" y="486" width="292.7" height="28" rx="4" fill="#2563eb"/>
+<text x="600.7478846153847" y="505" font-size="13.5" fill="#1f2328" font-weight="700" text-anchor="start">371.3 s</text>
+<text x="804" y="505" font-size="13.5" fill="#1f2328" font-weight="700" text-anchor="start">1.00× <tspan fill="#59636e" font-size="12">· 1.003</tspan></text>
+<text x="900" y="505" font-size="13" fill="#1f2328" font-weight="700" text-anchor="start">59.8 分钟/h</text>
+<text x="32" y="556" font-size="12.5" fill="#15803d" font-weight="600" text-anchor="start">→ GPU 稳态耗时缩短 135.4 s（−26.7%），按音频秒效率提升 +40.4%（1.40×）；ASR 回读通过率高于上游基线。</text>
+<text x="32" y="582" font-size="11.5" fill="#59636e" font-weight="400" text-anchor="start">注：耗时均为剔除模型加载的 GPU 稳态耗时；含模型加载的端到端耗时为 550.03 s → 407.70 s。</text>
+</g></svg>
