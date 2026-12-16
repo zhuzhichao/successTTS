@@ -252,6 +252,199 @@ def encode_pcm16_wav_bytes(
     return buf.getvalue()
 
 
+def _can_vectorize_wavenet(wavenet: Any) -> Optional[List[int]]:
+    """Return per-layer symmetric reflect padding ``p`` if ``wavenet`` matches upstream ``WN`` + ``SConv1d``.
+
+    Restricts the fast vectorized path strictly to the verified upstream ``WN`` architecture
+    (``in_layers`` with ``SConv1d(stride=1, causal=False, pad_mode='reflect')`` and odd effective
+    kernel size, ``res_skip_layers`` and optional ``cond_layer`` with ``kernel_size=1, stride=1``).
+    Any custom or non-matching module safely falls back to per-item slicing.
+    """
+    required = ("in_layers", "res_skip_layers", "n_layers", "hidden_channels", "drop")
+    if not all(hasattr(wavenet, attr) for attr in required):
+        return None
+    if getattr(type(wavenet), "__name__", "") != "WN":
+        return None
+    in_layers = wavenet.in_layers
+    res_skip_layers = wavenet.res_skip_layers
+    n_layers = int(wavenet.n_layers)
+    if len(in_layers) != n_layers or len(res_skip_layers) != n_layers:
+        return None
+
+    # Verify optional cond_layer and all res_skip_layers are 1x1 stride-1 convolutions
+    cond_layer = getattr(wavenet, "cond_layer", None)
+    if cond_layer is not None:
+        raw_cond = getattr(getattr(cond_layer, "conv", None), "conv", None)
+        if raw_cond is None or int(raw_cond.kernel_size[0]) != 1 or int(raw_cond.stride[0]) != 1:
+            return None
+    for rs_layer in res_skip_layers:
+        raw_rs = getattr(getattr(rs_layer, "conv", None), "conv", None)
+        if raw_rs is None or int(raw_rs.kernel_size[0]) != 1 or int(raw_rs.stride[0]) != 1:
+            return None
+
+    pads: List[int] = []
+    for layer in in_layers:
+        if getattr(layer, "causal", True) is not False:
+            return None
+        if getattr(layer, "pad_mode", None) != "reflect":
+            return None
+        norm_conv = getattr(layer, "conv", None)
+        raw_conv = getattr(norm_conv, "conv", None) if norm_conv is not None else None
+        if raw_conv is None:
+            return None
+        ks = int(raw_conv.kernel_size[0])
+        stride = int(raw_conv.stride[0])
+        dil = int(raw_conv.dilation[0])
+        eff_k = (ks - 1) * dil + 1
+        if stride != 1 or eff_k % 2 != 1:
+            return None
+        pads.append((eff_k - 1) // 2)
+    return pads
+
+
+def _build_exact_reflect_gather_plan(lens: Any, max_t: int, pad: int) -> Tuple[Any, Any]:
+    """Build pure-GPU ``(safe_idx, valid_src_mask)`` matching upstream ``encodec.pad1d(..., 'reflect')``.
+
+    Exact for ALL lengths ``L >= 1``, including ultra-short ``L <= pad`` where upstream ``pad1d``
+    zero-pads on the right to ``eff_L = max(L, pad + 1)`` before reflecting and slicing back.
+    Zero host-device sync (``.item()`` is never called).
+    """
+    import torch  # type: ignore
+
+    pos = torch.arange(-pad, max_t + pad, device=lens.device, dtype=torch.long).unsqueeze(0)
+    eff_last = (lens - 1).clamp(min=pad).unsqueeze(1)  # (B, 1), virtual length = max(L, pad + 1)
+    idx = pos.abs()
+    idx = torch.where(pos > eff_last, 2 * eff_last - pos, idx)
+    # Any reflected coordinate landing in [L, eff_L - 1] (or < 0 for far out-of-range padding) is zero
+    valid_src = (idx >= 0) & (idx < lens.unsqueeze(1))
+    safe_idx = idx.clamp(min=0, max=max(0, max_t - 1))
+    return safe_idx.unsqueeze(1), valid_src.unsqueeze(1)
+
+
+def patch_cfm_wavenet_exact_batch(cfm: Any) -> bool:
+    """Patch DiT's ``wavenet.forward`` so heterogeneous ``B > 1`` batches reflect-pad each
+    item at its exact valid frame length ``x_lens[b]`` with zero per-sample Python loops.
+
+    Upstream IndexTTS2's WaveNet uses ``SConv1d(..., pad_mode='reflect')`` across 8
+    layers and invokes layer 0 without masking right-padded frames. Under ``B > 1``
+    heterogeneous lengths, non-zero/padded frames replace the true reflect boundary
+    and bleed across all 25 Euler ODE steps into valid frames (causing up to 0.92 max
+    waveform divergence on 1-4 char short lines and audible tail echo/hollowness).
+
+    Fast vectorized path (verified upstream ``WN`` + ``SConv1d``):
+      - Computes per-sample reflect-pad ``torch.gather`` indices + virtual zero-pad mask
+        purely on GPU (exact for all ``L >= 1`` including ``L <= pad``, zero ``.item()``
+        host-device sync, single batched ``Conv1d`` per layer).
+    Fallback path (custom/mock WaveNet modules):
+      - Slices heterogeneous ``B > 1`` inputs per sample to ``x_lens[b]``.
+
+    Idempotent: safe to call multiple times.
+    """
+    if cfm is None:
+        return False
+    estimator = getattr(cfm, "estimator", None)
+    wavenet = getattr(estimator, "wavenet", None) if estimator is not None else None
+    if wavenet is None or not hasattr(wavenet, "forward"):
+        return False
+    if getattr(wavenet, "_successtts_exact_batch_patched", False):
+        return False
+
+    orig_forward = wavenet.forward
+    layer_pads = _can_vectorize_wavenet(wavenet)
+
+    if layer_pads is not None:
+        def _vectorized_wavenet_forward(self_wn: Any, x: Any, x_mask: Any, g: Any = None, **kwargs: Any) -> Any:
+            import torch  # type: ignore
+
+            if x_mask is None or x.ndim < 3 or int(x.shape[0]) <= 1:
+                return orig_forward(x, x_mask, g=g, **kwargs)
+
+            bsz, channels, max_t = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+            hidden = int(self_wn.hidden_channels)
+            lens = x_mask[:, 0, :].long().sum(dim=-1)  # (B,) pure GPU, no host sync
+
+            # Precompute gather plan once per unique pad value (all 8 layers share pad=2 in IndexTTS2)
+            gather_by_pad: Dict[int, Tuple[Any, Any]] = {}
+            for p in layer_pads:
+                if p > 0 and p not in gather_by_pad:
+                    safe_idx, valid_src = _build_exact_reflect_gather_plan(lens, max_t, p)
+                    gather_by_pad[p] = (
+                        safe_idx.expand(bsz, channels, max_t + 2 * p),
+                        valid_src.to(dtype=x.dtype),
+                    )
+
+            output = torch.zeros_like(x)
+            if g is not None:
+                g = self_wn.cond_layer(g)
+
+            for i in range(int(self_wn.n_layers)):
+                p = layer_pads[i]
+                in_layer = self_wn.in_layers[i]
+                if p > 0:
+                    safe_idx_exp, valid_src_f = gather_by_pad[p]
+                    x_pad = torch.gather(x, 2, safe_idx_exp) * valid_src_f
+                    x_in = in_layer.conv(x_pad)
+                else:
+                    x_in = in_layer.conv(x)
+
+                if g is not None:
+                    cond_offset = i * 2 * hidden
+                    g_l = g[:, cond_offset : cond_offset + 2 * hidden, :]
+                    in_act = x_in + g_l
+                else:
+                    in_act = x_in
+
+                t_act = torch.tanh(in_act[:, :hidden, :])
+                s_act = torch.sigmoid(in_act[:, hidden:, :])
+                acts = self_wn.drop(t_act * s_act)
+
+                res_skip_acts = self_wn.res_skip_layers[i](acts)
+                if i < int(self_wn.n_layers) - 1:
+                    x = (x + res_skip_acts[:, :hidden, :]) * x_mask
+                    output = output + res_skip_acts[:, hidden:, :]
+                else:
+                    output = output + res_skip_acts
+
+            return output * x_mask
+
+        wavenet.forward = types.MethodType(_vectorized_wavenet_forward, wavenet)
+        setattr(wavenet, "_successtts_exact_batch_mode", "vectorized_gather")
+        logger.info(
+            "Patched S2Mel DiT wavenet.forward with vectorized GPU reflect-pad gather (pads=%s).",
+            layer_pads,
+        )
+    else:
+        def _sliced_wavenet_forward(self_wn: Any, x: Any, x_mask: Any, g: Any = None, **kwargs: Any) -> Any:
+            import torch  # type: ignore
+
+            if x_mask is None or x.ndim < 3 or int(x.shape[0]) <= 1:
+                return orig_forward(x, x_mask, g=g, **kwargs)
+            bsz, _, max_t = x.shape
+            lens = x_mask[:, 0, :].long().sum(dim=-1)
+            if bool((lens == max_t).all().item()):
+                return orig_forward(x, x_mask, g=g, **kwargs)
+            out = torch.zeros_like(x)
+            for b in range(int(bsz)):
+                lb = int(lens[b].item())
+                if lb <= 0:
+                    continue
+                gb = None if g is None else g[b : b + 1]
+                out[b : b + 1, :, :lb] = orig_forward(
+                    x[b : b + 1, :, :lb],
+                    x_mask[b : b + 1, :, :lb],
+                    g=gb,
+                    **kwargs,
+                )
+            return out
+
+        wavenet.forward = types.MethodType(_sliced_wavenet_forward, wavenet)
+        setattr(wavenet, "_successtts_exact_batch_mode", "per_item_slice")
+        logger.info("Patched S2Mel DiT wavenet.forward with per-item slice reflect-pad fallback.")
+
+    setattr(wavenet, "_successtts_exact_batch_patched", True)
+    return True
+
+
 def patch_cfm_solve_euler(cfm_module: Any) -> bool:
     """Patch IndexTTS2 CFM ``solve_euler`` to hoist loop-invariant CFG tensors outside the Euler loop.
 
@@ -594,6 +787,7 @@ class SuccessTTSEngine:
         s2mel_models = getattr(getattr(self.model, "s2mel", None), "models", None)
         cfm = s2mel_models["cfm"] if (s2mel_models is not None and "cfm" in s2mel_models) else None
         patch_cfm_solve_euler(cfm)
+        patch_cfm_wavenet_exact_batch(cfm)
         patch_gpt_conditioning_exact_batch(getattr(self.model, "gpt", None))
 
         if self.frontend_adapter is not None:
